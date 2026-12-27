@@ -1,0 +1,56 @@
+
+# =========================
+# Android
+# =========================
+*.iml
+.gradle/
+ /local.properties
+.idea/caches/
+.idea/libraries/
+.idea/modules.xml
+.idea/workspace.xml
+.idea/navEditor.xml
+.idea/assetWizardSettings.xml
+.DS_Store
+captures/
+.externalNativeBuild/
+.cxx/
+
+# =========================
+# Python
+# =========================
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+
+# =========================
+# Environment variables / Secrets
+# =========================
+.env
+.env.*
+!.env.example
+
+# =========================
+# VS Code
+# =========================
+.vscode/
+
+# =========================
+# OS
+# =========================
+Thumbs.db
+
+# Additional exclusions
+**/local.properties
+**/.venv/
+**/venv/
+**/.env
+**/.env.*
+!**/.env.example
+**/__pycache__/
+**/build/
+.idea/
