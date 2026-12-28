@@ -54,3 +54,4 @@ Thumbs.db
 **/__pycache__/
 **/build/
 .idea/
+android-voice-assistant/backend/audit.log.jsonl

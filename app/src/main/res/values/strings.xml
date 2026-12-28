@@ -1,3 +1,4 @@
 <resources>
-    <string name="app_name">my_app</string>
+    <string name="app_name">Voice Assistant</string>
+    <string name="accessibility_service_description">Used only after your spoken confirmation to tap the Send button inside WhatsApp. Never reads passwords, banking apps, or uploads screen data.</string>
 </resources>

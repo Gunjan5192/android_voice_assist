@@ -4,92 +4,420 @@ import android.content.Context
 import android.content.Intent
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.provider.AlarmClock
+import android.provider.CalendarContract
 import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.provider.Settings
+import android.view.KeyEvent
 import org.json.JSONObject
+import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Locale
 
+/**
+ * Safety-first, Intent-first ActionExecutor implementing the full 10-category tool registry.
+ *
+ * - Never auto-sends WhatsApp messages or places direct calls without `confirmed = true`
+ *   AND a valid single-use `actionId` consumed from [PendingActionStore].
+ * - AccessibilityService is only used as a strictly scoped, one-shot fallback for tapping
+ *   Send in `com.whatsapp` after explicit user confirmation.
+ */
 class ActionExecutor(private val context: Context) {
 
-    fun execute(action: String, params: JSONObject): String? {
-        return when (action) {
-            "call_contact" -> handleCall(
-                name = params.optString("contact_name"),
-                number = params.optString("phone_number")
-            )
-            "open_app" -> handleOpenApp(params.optString("app_name"))
-            "set_alarm" -> handleSetAlarm(
-                hour = params.optInt("hour", 7),
-                minute = params.optInt("minute", 0),
-                label = params.optString("label", "Assistant Alarm")
-            )
-            "toggle_flashlight" -> handleFlashlight(params.optBoolean("enabled", true))
-            "toggle_setting" -> handleSetting(params.optString("setting"))
-            "open_camera" -> handleOpenCamera(params.optString("lens", "back"))
-            else -> null
+    fun execute(
+        intentName: String,
+        params: JSONObject,
+        confirmed: Boolean = false,
+        actionId: String? = null
+    ): ExecutionResult {
+        // Hard client-side guard: CONFIRM_REQUIRED actions CANNOT run without explicit approval
+        val requiredRisk = SafetyGuard.enforceRiskFloor(intentName, RiskLevel.SAFE)
+        if (requiredRisk == RiskLevel.BLOCKED) {
+            return ExecutionResult(false, "I blocked that action for your safety.")
+        }
+        if (requiredRisk == RiskLevel.CONFIRM_REQUIRED && !confirmed) {
+            return ExecutionResult(false, "Please confirm that action first.")
+        }
+
+        return try {
+            when (intentName) {
+                "whatsapp_send" -> handleWhatsAppSend(
+                    contactName = params.optString("contact_name"),
+                    phoneNumber = params.optString("phone_number"),
+                    message = params.optString("message"),
+                    actionId = actionId ?: SafetyGuard.newActionId()
+                )
+                "youtube_search" -> handleYouTube(params.optString("query"), autoPlay = false)
+                "youtube_play" -> handleYouTube(params.optString("query"), autoPlay = true)
+                "web_search" -> handleWebSearch(params.optString("query"))
+                "open_url" -> handleOpenUrl(params.optString("url"))
+                "dial_contact" -> handleDial(
+                    name = params.optString("contact_name"),
+                    number = params.optString("phone_number")
+                )
+                "call_contact" -> handleDirectCall(
+                    name = params.optString("contact_name"),
+                    number = params.optString("phone_number")
+                )
+                "send_sms" -> handleSendSms(
+                    name = params.optString("contact_name"),
+                    number = params.optString("phone_number"),
+                    message = params.optString("message")
+                )
+                "set_alarm" -> handleSetAlarm(
+                    hour = params.optInt("hour", 7),
+                    minute = params.optInt("minute", 0),
+                    label = params.optString("label", "Assistant Alarm")
+                )
+                "set_timer" -> handleSetTimer(
+                    seconds = params.optInt("seconds", 0),
+                    label = params.optString("label", "Timer")
+                )
+                "open_app" -> handleOpenApp(params.optString("app_name"))
+                "maps_search" -> handleMapsSearch(params.optString("query"))
+                "maps_navigate" -> handleMapsNavigate(
+                    params.optString("destination").ifBlank { params.optString("query") }
+                )
+                "adjust_volume" -> handleAdjustVolume(
+                    direction = params.optString("direction", "up"),
+                    level = if (params.has("level")) params.optInt("level", -1) else -1,
+                    streamName = params.optString("stream", "media")
+                )
+                "toggle_flashlight" -> handleFlashlight(params.optBoolean("enabled", true))
+                "media_control" -> handleMediaControl(params.optString("command", "toggle"))
+                "open_settings" -> handleSetting(params.optString("setting", "general"))
+                "open_camera" -> handleOpenCamera(params.optString("lens", "back"))
+                "create_calendar_event" -> handleCreateCalendarEvent(params)
+                "blocked" -> ExecutionResult(false, "I can't perform that action for your safety.")
+                "none" -> ExecutionResult(true, null)
+                else -> ExecutionResult(false, "I don't know how to do that yet.")
+            }
+        } catch (e: SecurityException) {
+            ExecutionResult(false, "I don't have the permission needed for that.")
+        } catch (e: Exception) {
+            ExecutionResult(false, "Couldn't complete that action on this phone.")
         }
     }
 
-    private fun handleFlashlight(enabled: Boolean): String? {
+    // 1. WhatsApp Messaging (Deep link + optional confirmed one-shot Accessibility Send)
+    private fun handleWhatsAppSend(
+        contactName: String,
+        phoneNumber: String,
+        message: String,
+        actionId: String
+    ): ExecutionResult {
+        if (message.isBlank()) {
+            return ExecutionResult(false, "What message should I send?")
+        }
+        val rawNumber = phoneNumber.ifBlank { lookupPhoneNumber(contactName) }
+            ?: return ExecutionResult(false, "I couldn't find $contactName in your contacts.")
+
+        val digits = rawNumber.replace(Regex("[^0-9+]"), "").removePrefix("+")
+        if (digits.length < 7) {
+            return ExecutionResult(false, "That phone number looks incomplete.")
+        }
+        // If 10-digit Indian local number with no country code, prefix 91 for WhatsApp deep link
+        val waNumber = if (digits.length == 10) "91$digits" else digits
+        val encodedText = URLEncoder.encode(message, "UTF-8")
+        val uri = Uri.parse("https://api.whatsapp.com/send?phone=$waNumber&text=$encodedText")
+
+        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+            setPackage("com.whatsapp")
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+
+        val accessibilityReady = AssistantAccessibilityService.isEnabled(context)
+        if (accessibilityReady) {
+            AssistantAccessibilityService.armWhatsAppSend(actionId)
+        }
+
+        return try {
+            context.startActivity(intent)
+            if (accessibilityReady) {
+                ExecutionResult(
+                    success = true,
+                    message = "Opening WhatsApp and sending your message.",
+                    awaitingAccessibility = true
+                )
+            } else {
+                ExecutionResult(
+                    success = true,
+                    message = "I've drafted the WhatsApp message for you. Tap Send, or enable Assistant Accessibility in Settings for hands-free sending."
+                )
+            }
+        } catch (e: Exception) {
+            AssistantAccessibilityService.disarmAll()
+            // Fallback without explicit package restriction
+            runCatching {
+                context.startActivity(Intent(Intent.ACTION_VIEW, uri).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                })
+                ExecutionResult(true, "Opened WhatsApp draft. Tap Send when ready.")
+            }.getOrElse {
+                ExecutionResult(false, "WhatsApp isn't installed on this phone.")
+            }
+        }
+    }
+
+    // 2. YouTube Playback & Search
+    private fun handleYouTube(query: String, autoPlay: Boolean): ExecutionResult {
+        if (query.isBlank()) return ExecutionResult(false, "What should I search on YouTube?")
+        val encoded = URLEncoder.encode(query, "UTF-8")
+
+        if (autoPlay) {
+            val playIntent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
+                putExtra(android.app.SearchManager.QUERY, query)
+                setPackage("com.google.android.youtube")
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+            if (tryStart(playIntent)) return ExecutionResult(true, null)
+        }
+
+        val appIntent = Intent(Intent.ACTION_VIEW, Uri.parse("vnd.youtube://results?search_query=$encoded")).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        if (tryStart(appIntent)) return ExecutionResult(true, null)
+
+        val webIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=$encoded")).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        return if (tryStart(webIntent)) ExecutionResult(true, null)
+        else ExecutionResult(false, "I couldn't open YouTube.")
+    }
+
+    // 3. Web Search & Browser
+    private fun handleWebSearch(query: String): ExecutionResult {
+        if (query.isBlank()) return ExecutionResult(false, "What should I search for?")
+        val webSearchIntent = Intent(Intent.ACTION_WEB_SEARCH).apply {
+            putExtra(android.app.SearchManager.QUERY, query)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        if (tryStart(webSearchIntent)) return ExecutionResult(true, null)
+
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val fallback = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=$encoded")).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        return if (tryStart(fallback)) ExecutionResult(true, null)
+        else ExecutionResult(false, "I couldn't open a browser for that search.")
+    }
+
+    private fun handleOpenUrl(rawUrl: String): ExecutionResult {
+        val url = rawUrl.trim()
+        if (url.isBlank()) return ExecutionResult(false, "Which website should I open?")
+        val normalized = if (url.startsWith("http://") || url.startsWith("https://")) url else "https://$url"
+        val uri = Uri.parse(normalized)
+        if (uri.scheme != "http" && uri.scheme != "https") {
+            return ExecutionResult(false, "I can only open safe web links.")
+        }
+        val intent = Intent(Intent.ACTION_VIEW, uri).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK }
+        return if (tryStart(intent)) ExecutionResult(true, null)
+        else ExecutionResult(false, "I couldn't open that link.")
+    }
+
+    // 4. Phone Calls (ACTION_DIAL by default; ACTION_CALL only after confirmation) & SMS draft
+    private fun handleDial(name: String, number: String): ExecutionResult {
+        val target = number.ifBlank { lookupPhoneNumber(name) }
+            ?: return ExecutionResult(false, "I couldn't find $name in your contacts.")
+        val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$target")).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        return if (tryStart(intent)) ExecutionResult(true, null)
+        else ExecutionResult(false, "I couldn't open the dialer.")
+    }
+
+    private fun handleDirectCall(name: String, number: String): ExecutionResult {
+        val target = number.ifBlank { lookupPhoneNumber(name) }
+            ?: return ExecutionResult(false, "I couldn't find $name in your contacts.")
+        val callIntent = Intent(Intent.ACTION_CALL, Uri.parse("tel:$target")).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        return try {
+            context.startActivity(callIntent)
+            ExecutionResult(true, null)
+        } catch (e: SecurityException) {
+            // Safe fallback to dialer if CALL_PHONE permission isn't granted
+            handleDial(name, target)
+            ExecutionResult(true, "Call permission isn't granted, so I opened the dialer instead.")
+        }
+    }
+
+    private fun handleSendSms(name: String, number: String, message: String): ExecutionResult {
+        val target = number.ifBlank { lookupPhoneNumber(name) }
+            ?: return ExecutionResult(false, "I couldn't find $name in your contacts.")
+        val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:${Uri.encode(target)}")).apply {
+            putExtra("sms_body", message)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        return if (tryStart(intent)) {
+            ExecutionResult(true, "I've drafted your text message. Tap Send when you're ready.")
+        } else {
+            ExecutionResult(false, "I couldn't open your Messages app.")
+        }
+    }
+
+    // 5. Alarms & Timers
+    private fun handleSetAlarm(hour: Int, minute: Int, label: String): ExecutionResult {
+        val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+            putExtra(AlarmClock.EXTRA_HOUR, hour.coerceIn(0, 23))
+            putExtra(AlarmClock.EXTRA_MINUTES, minute.coerceIn(0, 59))
+            putExtra(AlarmClock.EXTRA_MESSAGE, label.ifBlank { "Assistant Alarm" })
+            putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        return if (tryStart(intent)) ExecutionResult(true, null)
+        else ExecutionResult(false, "I couldn't find a clock app to set that alarm.")
+    }
+
+    private fun handleSetTimer(seconds: Int, label: String): ExecutionResult {
+        if (seconds <= 0) return ExecutionResult(false, "How long should I set the timer for?")
+        val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
+            putExtra(AlarmClock.EXTRA_LENGTH, seconds)
+            putExtra(AlarmClock.EXTRA_MESSAGE, label.ifBlank { "Timer" })
+            putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        return if (tryStart(intent)) ExecutionResult(true, null)
+        else ExecutionResult(false, "I couldn't find a clock app to start that timer.")
+    }
+
+    // 6. App Launcher
+    private fun handleOpenApp(appName: String): ExecutionResult {
+        if (appName.isBlank()) return ExecutionResult(false, "Which app should I open?")
+        val pm = context.packageManager
+        val launchable = pm.queryIntentActivities(
+            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0
+        )
+        val match = launchable.firstOrNull {
+            it.loadLabel(pm).toString().equals(appName, ignoreCase = true)
+        } ?: launchable.firstOrNull {
+            it.loadLabel(pm).toString().contains(appName, ignoreCase = true)
+        } ?: return ExecutionResult(false, "I couldn't find an app named $appName.")
+
+        val intent = pm.getLaunchIntentForPackage(match.activityInfo.packageName)
+            ?: return ExecutionResult(false, "I can't launch $appName directly.")
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return if (tryStart(intent)) ExecutionResult(true, null)
+        else ExecutionResult(false, "I couldn't open $appName.")
+    }
+
+    // 7. Navigation / Maps
+    private fun handleMapsSearch(query: String): ExecutionResult {
+        if (query.isBlank()) return ExecutionResult(false, "What place should I search for?")
+        val uri = Uri.parse("geo:0,0?q=${URLEncoder.encode(query, "UTF-8")}")
+        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+            setPackage("com.google.android.apps.maps")
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        if (tryStart(intent)) return ExecutionResult(true, null)
+        val fallback = Intent(Intent.ACTION_VIEW, uri).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK }
+        return if (tryStart(fallback)) ExecutionResult(true, null)
+        else ExecutionResult(false, "I couldn't open a maps app.")
+    }
+
+    private fun handleMapsNavigate(destination: String): ExecutionResult {
+        if (destination.isBlank()) return ExecutionResult(false, "Where would you like to navigate?")
+        val uri = Uri.parse("google.navigation:q=${URLEncoder.encode(destination, "UTF-8")}")
+        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+            setPackage("com.google.android.apps.maps")
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        if (tryStart(intent)) return ExecutionResult(true, null)
+        return handleMapsSearch(destination)
+    }
+
+    // 8. System & Media Controls
+    private fun handleAdjustVolume(direction: String, level: Int, streamName: String): ExecutionResult {
+        val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val stream = when (streamName.lowercase()) {
+            "ring" -> AudioManager.STREAM_RING
+            "alarm" -> AudioManager.STREAM_ALARM
+            else -> AudioManager.STREAM_MUSIC
+        }
+        val flags = AudioManager.FLAG_SHOW_UI
+        when (direction.lowercase()) {
+            "up" -> audio.adjustStreamVolume(stream, AudioManager.ADJUST_RAISE, flags)
+            "down" -> audio.adjustStreamVolume(stream, AudioManager.ADJUST_LOWER, flags)
+            "mute" -> audio.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, flags)
+            "unmute" -> audio.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, flags)
+            "set" -> {
+                if (level in 0..100) {
+                    val maxVol = audio.getStreamMaxVolume(stream)
+                    val targetVol = (maxVol * (level / 100f)).toInt().coerceIn(0, maxVol)
+                    audio.setStreamVolume(stream, targetVol, flags)
+                }
+            }
+            else -> audio.adjustStreamVolume(stream, AudioManager.ADJUST_RAISE, flags)
+        }
+        return ExecutionResult(true, null)
+    }
+
+    private fun handleFlashlight(enabled: Boolean): ExecutionResult {
         return try {
             val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
             val flashCameraId = cameraManager.cameraIdList.firstOrNull { id ->
                 val chars = cameraManager.getCameraCharacteristics(id)
                 chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true &&
-                        chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+                    chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
             } ?: cameraManager.cameraIdList.firstOrNull { id ->
                 cameraManager.getCameraCharacteristics(id)
                     .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-            } ?: return "No flashlight found on this phone."
+            } ?: return ExecutionResult(false, "No flashlight found on this phone.")
 
             cameraManager.setTorchMode(flashCameraId, enabled)
-            null
+            ExecutionResult(true, null)
         } catch (e: Exception) {
-            "I couldn't change the flashlight right now."
+            ExecutionResult(false, "I couldn't change the flashlight right now.")
         }
     }
 
-    private fun handleSetting(setting: String): String? {
+    private fun handleMediaControl(command: String): ExecutionResult {
+        val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val keyCode = when (command.lowercase()) {
+            "play" -> KeyEvent.KEYCODE_MEDIA_PLAY
+            "pause" -> KeyEvent.KEYCODE_MEDIA_PAUSE
+            "next" -> KeyEvent.KEYCODE_MEDIA_NEXT
+            "previous", "prev" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+            else -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+        }
+        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+        return ExecutionResult(true, null)
+    }
+
+    private fun handleSetting(setting: String): ExecutionResult {
+        if (SafetyGuard.isBlockedSetting(setting)) {
+            return ExecutionResult(false, "I can't open sensitive security or reset settings automatically.")
+        }
         val primaryIntent = when (setting.lowercase()) {
-            "wifi" -> {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    Intent(Settings.Panel.ACTION_WIFI)
-                } else {
-                    Intent(Settings.ACTION_WIFI_SETTINGS)
-                }
+            "wifi" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                Intent(Settings.Panel.ACTION_WIFI)
+            } else {
+                Intent(Settings.ACTION_WIFI_SETTINGS)
             }
-            "mobile_data" -> {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY)
-                } else {
-                    Intent(Settings.ACTION_DATA_ROAMING_SETTINGS)
-                }
+            "mobile_data" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY)
+            } else {
+                Intent(Settings.ACTION_DATA_ROAMING_SETTINGS)
             }
             "bluetooth" -> Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
-            else -> return "I don't know how to open $setting settings yet."
-        }.apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK
-        }
+            "display" -> Intent(Settings.ACTION_DISPLAY_SETTINGS)
+            "sound" -> Intent(Settings.ACTION_SOUND_SETTINGS)
+            "general", "" -> Intent(Settings.ACTION_SETTINGS)
+            else -> return ExecutionResult(false, "I don't know how to open $setting settings yet.")
+        }.apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK }
 
-        return try {
-            context.startActivity(primaryIntent)
-            null
-        } catch (e: Exception) {
-            val fallback = when (setting.lowercase()) {
-                "wifi" -> Intent(Settings.ACTION_WIFI_SETTINGS)
-                "mobile_data" -> Intent(Settings.ACTION_WIRELESS_SETTINGS)
-                "bluetooth" -> Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
-                else -> Intent(Settings.ACTION_SETTINGS)
-            }.apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK }
-            context.startActivity(fallback)
-            null
-        }
+        if (tryStart(primaryIntent)) return ExecutionResult(true, null)
+        val fallback = Intent(Settings.ACTION_SETTINGS).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK }
+        return if (tryStart(fallback)) ExecutionResult(true, null)
+        else ExecutionResult(false, "I couldn't open Settings.")
     }
 
-    private fun handleOpenCamera(lens: String): String? {
+    private fun handleOpenCamera(lens: String): ExecutionResult {
         val isFront = lens.equals("front", ignoreCase = true)
         val intent = Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK
@@ -105,65 +433,66 @@ class ActionExecutor(private val context: Context) {
                 putExtra("com.google.assistant.extra.USE_FRONT_CAMERA", false)
             }
         }
-        return try {
-            context.startActivity(intent)
-            null
-        } catch (e: Exception) {
-            "I couldn't open the camera."
+        return if (tryStart(intent)) ExecutionResult(true, null)
+        else ExecutionResult(false, "I couldn't open the camera.")
+    }
+
+    // 9. Calendar & Reminders (draft via ACTION_INSERT)
+    private fun handleCreateCalendarEvent(params: JSONObject): ExecutionResult {
+        val title = params.optString("title").trim()
+        if (title.isBlank()) return ExecutionResult(false, "What should I title the calendar event?")
+
+        val intent = Intent(Intent.ACTION_INSERT).apply {
+            data = CalendarContract.Events.CONTENT_URI
+            putExtra(CalendarContract.Events.TITLE, title)
+            val location = params.optString("location")
+            if (location.isNotBlank()) putExtra(CalendarContract.Events.EVENT_LOCATION, location)
+            val startMs = parseIsoToMillis(params.optString("start_time_iso"))
+            if (startMs != null) {
+                val durationMin = params.optInt("duration_minutes", 60).coerceAtLeast(5)
+                putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, startMs)
+                putExtra(CalendarContract.EXTRA_EVENT_END_TIME, startMs + durationMin * 60_000L)
+            }
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        return if (tryStart(intent)) {
+            ExecutionResult(true, "I've drafted the calendar event. Review and tap Save.")
+        } else {
+            ExecutionResult(false, "I couldn't open your Calendar app.")
         }
     }
 
-    private fun handleCall(name: String, number: String): String? {
-        val targetNumber = number.ifBlank { lookupPhoneNumber(name) }
-            ?: return "I couldn't find $name in your contacts."
-
-        val callIntent = Intent(Intent.ACTION_CALL).apply {
-            data = Uri.parse("tel:$targetNumber")
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+    private fun parseIsoToMillis(iso: String): Long? {
+        if (iso.isBlank()) return null
+        val formats = listOf("yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm", "yyyy-MM-dd HH:mm")
+        for (pattern in formats) {
+            val parsed = runCatching {
+                SimpleDateFormat(pattern, Locale.US).parse(iso.trim())?.time
+            }.getOrNull()
+            if (parsed != null) return parsed
         }
-        context.startActivity(callIntent)
         return null
     }
 
     private fun lookupPhoneNumber(contactName: String): String? {
         if (contactName.isBlank()) return null
-        val cursor = context.contentResolver.query(
-            ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-            arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER),
-            "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?",
-            arrayOf("%$contactName%"),
-            null
-        )
-        cursor?.use {
-            if (it.moveToFirst()) return it.getString(0)
-        }
-        return null
+        return runCatching {
+            context.contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER),
+                "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?",
+                arrayOf("%$contactName%"),
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+        }.getOrNull()
     }
 
-    private fun handleOpenApp(appName: String): String? {
-        val pm = context.packageManager
-        val launchable = pm.queryIntentActivities(
-            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0
-        )
-        val match = launchable.firstOrNull {
-            it.loadLabel(pm).toString().contains(appName, ignoreCase = true)
-        } ?: return "I couldn't find an app named $appName."
-
-        val intent = pm.getLaunchIntentForPackage(match.activityInfo.packageName)
-        intent?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        context.startActivity(intent)
-        return null
-    }
-
-    private fun handleSetAlarm(hour: Int, minute: Int, label: String): String? {
-        val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
-            putExtra(AlarmClock.EXTRA_HOUR, hour)
-            putExtra(AlarmClock.EXTRA_MINUTES, minute)
-            putExtra(AlarmClock.EXTRA_MESSAGE, label)
-            putExtra(AlarmClock.EXTRA_SKIP_UI, true)
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK
-        }
-        context.startActivity(intent)
-        return null
+    private fun tryStart(intent: Intent): Boolean {
+        return runCatching {
+            context.startActivity(intent)
+            true
+        }.getOrDefault(false)
     }
 }
