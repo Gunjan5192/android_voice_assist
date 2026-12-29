@@ -22,7 +22,8 @@ class AuditLogger(context: Context) {
         intent: String,
         riskLevel: RiskLevel,
         status: String,
-        detail: String = ""
+        detail: String = "",
+        latencyMs: Long? = null
     ) {
         val ts = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
             timeZone = TimeZone.getTimeZone("UTC")
@@ -35,6 +36,9 @@ class AuditLogger(context: Context) {
             .put("risk_level", riskLevel.name)
             .put("status", status)
             .put("detail", detail.take(160))
+        if (latencyMs != null) {
+            obj.put("latency_ms", latencyMs)
+        }
 
         synchronized(lock) {
             runCatching {
@@ -43,7 +47,7 @@ class AuditLogger(context: Context) {
         }
     }
 
-    fun readRecent(limit: Int = 20): List<AuditEntry> {
+    fun readRecent(limit: Int = 25): List<AuditEntry> {
         synchronized(lock) {
             if (!file.exists()) return emptyList()
             val lines = runCatching { file.readLines() }.getOrElse { return emptyList() }
@@ -56,10 +60,17 @@ class AuditLogger(context: Context) {
                         intent = obj.optString("intent"),
                         riskLevel = obj.optString("risk_level"),
                         status = obj.optString("status"),
-                        detail = obj.optString("detail")
+                        detail = obj.optString("detail"),
+                        latencyMs = if (obj.has("latency_ms") && !obj.isNull("latency_ms")) obj.optLong("latency_ms") else null
                     )
                 }.getOrNull()
             }
+        }
+    }
+
+    fun clear() {
+        synchronized(lock) {
+            runCatching { if (file.exists()) file.delete() }
         }
     }
 }

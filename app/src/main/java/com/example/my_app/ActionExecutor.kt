@@ -1,7 +1,9 @@
 package com.example.my_app
 
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
@@ -9,7 +11,6 @@ import android.net.Uri
 import android.os.Build
 import android.provider.AlarmClock
 import android.provider.CalendarContract
-import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.provider.Settings
 import android.view.KeyEvent
@@ -19,12 +20,12 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 
 /**
- * Safety-first, Intent-first ActionExecutor implementing the full 10-category tool registry.
+ * Safety-first, Intent-first ActionExecutor implementing the full tool registry.
  *
  * - Never auto-sends WhatsApp messages or places direct calls without `confirmed = true`
  *   AND a valid single-use `actionId` consumed from [PendingActionStore].
- * - AccessibilityService is only used as a strictly scoped, one-shot fallback for tapping
- *   Send in `com.whatsapp` after explicit user confirmation.
+ * - Supports both `com.whatsapp` and `com.whatsapp.w4b` (WhatsApp Business).
+ * - Checks keyguard lock state before attempting Accessibility auto-send.
  */
 class ActionExecutor(private val context: Context) {
 
@@ -32,9 +33,9 @@ class ActionExecutor(private val context: Context) {
         intentName: String,
         params: JSONObject,
         confirmed: Boolean = false,
-        actionId: String? = null
+        actionId: String? = null,
+        hypotheses: List<String> = emptyList()
     ): ExecutionResult {
-        // Hard client-side guard: CONFIRM_REQUIRED actions CANNOT run without explicit approval
         val requiredRisk = SafetyGuard.enforceRiskFloor(intentName, RiskLevel.SAFE)
         if (requiredRisk == RiskLevel.BLOCKED) {
             return ExecutionResult(false, "I blocked that action for your safety.")
@@ -77,7 +78,7 @@ class ActionExecutor(private val context: Context) {
                     seconds = params.optInt("seconds", 0),
                     label = params.optString("label", "Timer")
                 )
-                "open_app" -> handleOpenApp(params.optString("app_name"))
+                "open_app" -> handleOpenApp(params.optString("app_name"), hypotheses)
                 "maps_search" -> handleMapsSearch(params.optString("query"))
                 "maps_navigate" -> handleMapsNavigate(
                     params.optString("destination").ifBlank { params.optString("query") }
@@ -92,18 +93,37 @@ class ActionExecutor(private val context: Context) {
                 "open_settings" -> handleSetting(params.optString("setting", "general"))
                 "open_camera" -> handleOpenCamera(params.optString("lens", "back"))
                 "create_calendar_event" -> handleCreateCalendarEvent(params)
-                "blocked" -> ExecutionResult(false, "I can't perform that action for your safety.")
+                "CLICK_NODE" -> AssistantAccessibilityService.clickNode(
+                    nodeId = if (params.has("nodeId") && !params.isNull("nodeId")) params.optInt("nodeId") else null,
+                    text = params.optString("text").ifBlank { null },
+                    contentDesc = params.optString("contentDesc").ifBlank { null },
+                    confirmed = confirmed
+                )
+                "TYPE_TEXT" -> AssistantAccessibilityService.typeText(
+                    nodeId = if (params.has("nodeId") && !params.isNull("nodeId")) params.optInt("nodeId") else null,
+                    textToType = params.optString("text"),
+                    targetHint = params.optString("target_hint").ifBlank { null }
+                )
+                "SCROLL" -> AssistantAccessibilityService.scroll(
+                    direction = params.optString("direction", "DOWN")
+                )
+                "WAIT_AND_RECHECK" -> ExecutionResult(
+                    success = true,
+                    message = null,
+                    shouldRecheckScreenAfterMs = params.optLong("delay_ms", 900L).coerceIn(500L, 1500L)
+                )
+                "blocked" -> ExecutionResult(false, "Blocked")
                 "none" -> ExecutionResult(true, null)
-                else -> ExecutionResult(false, "I don't know how to do that yet.")
+                else -> ExecutionResult(false, "Unsupported action.")
             }
-        } catch (e: SecurityException) {
+        } catch (_: SecurityException) {
             ExecutionResult(false, "I don't have the permission needed for that.")
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             ExecutionResult(false, "Couldn't complete that action on this phone.")
         }
     }
 
-    // 1. WhatsApp Messaging (Deep link + optional confirmed one-shot Accessibility Send)
+    // 1. WhatsApp Messaging (com.whatsapp -> com.whatsapp.w4b fallback + safe Accessibility Send)
     private fun handleWhatsAppSend(
         contactName: String,
         phoneNumber: String,
@@ -113,26 +133,54 @@ class ActionExecutor(private val context: Context) {
         if (message.isBlank()) {
             return ExecutionResult(false, "What message should I send?")
         }
-        val rawNumber = phoneNumber.ifBlank { lookupPhoneNumber(contactName) }
+
+        val waPackage = findInstalledWhatsAppPackage(context)
+            ?: return ExecutionResult(
+                false,
+                "Neither WhatsApp nor WhatsApp Business is installed on this phone."
+            )
+
+        val rawNumber = phoneNumber.ifBlank { lookupSinglePhoneNumber(contactName) }
             ?: return ExecutionResult(false, "I couldn't find $contactName in your contacts.")
 
-        val digits = rawNumber.replace(Regex("[^0-9+]"), "").removePrefix("+")
-        if (digits.length < 7) {
-            return ExecutionResult(false, "That phone number looks incomplete.")
-        }
-        // If 10-digit Indian local number with no country code, prefix 91 for WhatsApp deep link
-        val waNumber = if (digits.length == 10) "91$digits" else digits
+        val normalized = PhoneNumberNormalizer.normalize(rawNumber)
+            ?: return ExecutionResult(false, "That phone number looks incomplete.")
+
         val encodedText = URLEncoder.encode(message, "UTF-8")
-        val uri = Uri.parse("https://api.whatsapp.com/send?phone=$waNumber&text=$encodedText")
+        val uri = Uri.parse("https://api.whatsapp.com/send?phone=${normalized.whatsappDigits}&text=$encodedText")
 
         val intent = Intent(Intent.ACTION_VIEW, uri).apply {
-            setPackage("com.whatsapp")
+            setPackage(waPackage)
             flags = Intent.FLAG_ACTIVITY_NEW_TASK
         }
 
+        val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        val isLocked = keyguard?.isKeyguardLocked == true
         val accessibilityReady = AssistantAccessibilityService.isEnabled(context)
+
+        if (isLocked) {
+            AssistantAccessibilityService.disarmAll()
+            return ExecutionResult(
+                false,
+                "Your phone is locked. Please unlock it before I send the WhatsApp message."
+            )
+        }
+
         if (accessibilityReady) {
-            AssistantAccessibilityService.armWhatsAppSend(actionId)
+            val audit = AuditLogger(context)
+            AssistantAccessibilityService.armWhatsAppSend(
+                actionId = actionId,
+                targetPackage = waPackage,
+                onTimeout = {
+                    audit.log(
+                        actionId,
+                        "whatsapp_send",
+                        RiskLevel.CONFIRM_REQUIRED,
+                        "aborted_timeout_send_not_found",
+                        "Send button not found within 3.5s; left draft for manual tap"
+                    )
+                }
+            )
         }
 
         return try {
@@ -140,26 +188,18 @@ class ActionExecutor(private val context: Context) {
             if (accessibilityReady) {
                 ExecutionResult(
                     success = true,
-                    message = "Opening WhatsApp and sending your message.",
+                    message = "Sending",
                     awaitingAccessibility = true
                 )
             } else {
                 ExecutionResult(
                     success = true,
-                    message = "I've drafted the WhatsApp message for you. Tap Send, or enable Assistant Accessibility in Settings for hands-free sending."
+                    message = "Draft ready"
                 )
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             AssistantAccessibilityService.disarmAll()
-            // Fallback without explicit package restriction
-            runCatching {
-                context.startActivity(Intent(Intent.ACTION_VIEW, uri).apply {
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                })
-                ExecutionResult(true, "Opened WhatsApp draft. Tap Send when ready.")
-            }.getOrElse {
-                ExecutionResult(false, "WhatsApp isn't installed on this phone.")
-            }
+            ExecutionResult(false, "Couldn't open WhatsApp.")
         }
     }
 
@@ -221,7 +261,7 @@ class ActionExecutor(private val context: Context) {
 
     // 4. Phone Calls (ACTION_DIAL by default; ACTION_CALL only after confirmation) & SMS draft
     private fun handleDial(name: String, number: String): ExecutionResult {
-        val target = number.ifBlank { lookupPhoneNumber(name) }
+        val target = number.ifBlank { lookupSinglePhoneNumber(name) }
             ?: return ExecutionResult(false, "I couldn't find $name in your contacts.")
         val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$target")).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK
@@ -231,7 +271,7 @@ class ActionExecutor(private val context: Context) {
     }
 
     private fun handleDirectCall(name: String, number: String): ExecutionResult {
-        val target = number.ifBlank { lookupPhoneNumber(name) }
+        val target = number.ifBlank { lookupSinglePhoneNumber(name) }
             ?: return ExecutionResult(false, "I couldn't find $name in your contacts.")
         val callIntent = Intent(Intent.ACTION_CALL, Uri.parse("tel:$target")).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK
@@ -239,15 +279,14 @@ class ActionExecutor(private val context: Context) {
         return try {
             context.startActivity(callIntent)
             ExecutionResult(true, null)
-        } catch (e: SecurityException) {
-            // Safe fallback to dialer if CALL_PHONE permission isn't granted
+        } catch (_: SecurityException) {
             handleDial(name, target)
             ExecutionResult(true, "Call permission isn't granted, so I opened the dialer instead.")
         }
     }
 
     private fun handleSendSms(name: String, number: String, message: String): ExecutionResult {
-        val target = number.ifBlank { lookupPhoneNumber(name) }
+        val target = number.ifBlank { lookupSinglePhoneNumber(name) }
             ?: return ExecutionResult(false, "I couldn't find $name in your contacts.")
         val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:${Uri.encode(target)}")).apply {
             putExtra("sms_body", message)
@@ -285,24 +324,23 @@ class ActionExecutor(private val context: Context) {
         else ExecutionResult(false, "I couldn't find a clock app to start that timer.")
     }
 
-    // 6. App Launcher
-    private fun handleOpenApp(appName: String): ExecutionResult {
-        if (appName.isBlank()) return ExecutionResult(false, "Which app should I open?")
-        val pm = context.packageManager
-        val launchable = pm.queryIntentActivities(
-            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0
-        )
-        val match = launchable.firstOrNull {
-            it.loadLabel(pm).toString().equals(appName, ignoreCase = true)
-        } ?: launchable.firstOrNull {
-            it.loadLabel(pm).toString().contains(appName, ignoreCase = true)
-        } ?: return ExecutionResult(false, "I couldn't find an app named $appName.")
+    // 6. App Launcher (device alias fallback + phonetic/fuzzy matching across hypotheses)
+    private fun handleOpenApp(appName: String, hypotheses: List<String> = emptyList()): ExecutionResult {
+        if (appName.isBlank()) return ExecutionResult(false, "Which app?")
 
-        val intent = pm.getLaunchIntentForPackage(match.activityInfo.packageName)
-            ?: return ExecutionResult(false, "I can't launch $appName directly.")
+        // Safety net: even if LLM returned open_app("torch"), execute toggle_flashlight instead!
+        AppLauncherResolver.resolveDeviceAlias(appName, enable = true)?.let { alias ->
+            return execute(alias.intent, alias.params, confirmed = false)
+        }
+
+        val entry = AppLauncherResolver.resolveBestApp(context, appName, hypotheses)
+            ?: return ExecutionResult(false, "App not found: $appName")
+
+        val intent = context.packageManager.getLaunchIntentForPackage(entry.packageName)
+            ?: return ExecutionResult(false, "Can't open ${entry.label}")
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        return if (tryStart(intent)) ExecutionResult(true, null)
-        else ExecutionResult(false, "I couldn't open $appName.")
+        return if (tryStart(intent)) ExecutionResult(true, "Opening ${entry.label}")
+        else ExecutionResult(false, "Couldn't open ${entry.label}")
     }
 
     // 7. Navigation / Maps
@@ -370,7 +408,7 @@ class ActionExecutor(private val context: Context) {
 
             cameraManager.setTorchMode(flashCameraId, enabled)
             ExecutionResult(true, null)
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             ExecutionResult(false, "I couldn't change the flashlight right now.")
         }
     }
@@ -474,19 +512,12 @@ class ActionExecutor(private val context: Context) {
         return null
     }
 
-    private fun lookupPhoneNumber(contactName: String): String? {
-        if (contactName.isBlank()) return null
-        return runCatching {
-            context.contentResolver.query(
-                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-                arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER),
-                "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?",
-                arrayOf("%$contactName%"),
-                null
-            )?.use { cursor ->
-                if (cursor.moveToFirst()) cursor.getString(0) else null
-            }
-        }.getOrNull()
+    private fun lookupSinglePhoneNumber(contactName: String): String? {
+        return when (val r = ContactResolver.resolve(context, contactName)) {
+            is ContactResolver.Result.Single -> r.candidate.e164Number
+            is ContactResolver.Result.Multiple -> r.candidates.firstOrNull()?.e164Number
+            else -> null
+        }
     }
 
     private fun tryStart(intent: Intent): Boolean {
@@ -494,5 +525,25 @@ class ActionExecutor(private val context: Context) {
             context.startActivity(intent)
             true
         }.getOrDefault(false)
+    }
+
+    companion object {
+        fun findInstalledWhatsAppPackage(context: Context): String? {
+            val pm = context.packageManager
+            val candidates = listOf("com.whatsapp", "com.whatsapp.w4b")
+            for (pkg in candidates) {
+                val installed = runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0))
+                    } else {
+                        @Suppress("DEPRECATION")
+                        pm.getPackageInfo(pkg, 0)
+                    }
+                    true
+                }.getOrDefault(false)
+                if (installed) return pkg
+            }
+            return null
+        }
     }
 }

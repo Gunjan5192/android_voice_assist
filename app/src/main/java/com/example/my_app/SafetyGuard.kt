@@ -5,16 +5,19 @@ import java.util.UUID
 /**
  * Client-side defense-in-depth safety guard.
  * Enforces risk floor, sensitive-screen checks, single-use confirmation tokens (20s TTL),
- * package allowlisting, and voice command classification independent of the LLM.
+ * package allowlisting (WhatsApp + WhatsApp Business), session TTL checks (5 min),
+ * and voice command classification independent of the LLM.
  */
 object SafetyGuard {
 
     const val PENDING_TIMEOUT_MS = 20_000L
-    const val ACCESSIBILITY_ARM_TIMEOUT_MS = 15_000L
+    const val SESSION_TTL_MS = 300_000L // 5-minute multi-turn session TTL
+    const val ACCESSIBILITY_ARM_TIMEOUT_MS = 3_500L // Abort safely if Send not found quickly
 
     /** Strictly allowlisted packages for AccessibilityService automation. */
     val ALLOWLISTED_ACCESSIBILITY_PACKAGES: Set<String> = setOf(
-        "com.whatsapp"
+        "com.whatsapp",
+        "com.whatsapp.w4b"
     )
 
     private val CONFIRM_REQUIRED_INTENTS = setOf(
@@ -52,13 +55,23 @@ object SafetyGuard {
         "packageinstaller", "settings.security"
     )
 
+    private val DESTRUCTIVE_CLICK_REGEX = Regex(
+        """\b(confirm\s*ride|book\s*ride|book\s*now|request\s*uber|confirm\s*uber|pay\s*now|place\s*order|checkout|complete\s*payment|send\s*money|transfer|delete|uninstall|remove\s*account|send\s*message|^send$|^pay$|^book$)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
     private val CANCEL_REGEX = Regex(
         """^\s*(cancel|stop|never\s*mind|abort|forget\s*it|no\s+thanks|don'?t\s+send|don'?t|nah|no)\s*[.!?]*\s*$""",
         RegexOption.IGNORE_CASE
     )
 
     private val CONFIRM_REGEX = Regex(
-        """^\s*(yes|yep|yeah|send|send\s+it|confirm|go\s+ahead|do\s+it|call|place\s+it|create\s+it|okay\s+send|ok\s+send|ok|okay|sure|proceed)\s*[.!?]*\s*$""",
+        """^\s*(yes|yep|yeah|yes\s*,?\s*send(\s+it)?|send|send\s+it|confirm|go\s+ahead|do\s+it|call|place\s+it|create\s+it|okay\s+send|ok\s+send|ok|okay|sure|proceed)\s*[.!?]*\s*$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val EDIT_PREFIX_REGEX = Regex(
+        """^\s*(?:actually\s*,?\s*)?(?:change|edit|make|update|replace)(?:\s+(?:the\s+)?(?:message|text|it|draft))?\s+(?:to|with)\s+(.+?)\s*[.!?]*$""",
         RegexOption.IGNORE_CASE
     )
 
@@ -66,6 +79,9 @@ object SafetyGuard {
         """\b(change|edit|update|replace|instead|modify)\b""",
         RegexOption.IGNORE_CASE
     )
+
+    private val TIME_VALUE_REGEX = Regex("""^\d{1,2}(?::\d{2})?\s*(?:am|pm)?$""", RegexOption.IGNORE_CASE)
+    private val TIME_IN_TEXT_REGEX = Regex("""\b(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\b""", RegexOption.IGNORE_CASE)
 
     fun enforceRiskFloor(intent: String, serverRisk: RiskLevel): RiskLevel {
         val localFloor = when {
@@ -81,6 +97,17 @@ object SafetyGuard {
     fun isConfirmPhrase(text: String): Boolean = CONFIRM_REGEX.matches(text)
 
     fun isEditPhrase(text: String): Boolean = EDIT_REGEX.containsMatchIn(text)
+
+    fun extractEditValue(text: String): String? =
+        EDIT_PREFIX_REGEX.matchEntire(text.trim())?.groupValues?.getOrNull(1)?.trim()?.trim('\'', '"')
+
+    fun applySmartEdit(oldMessage: String, editValue: String): String {
+        val clean = editValue.trim().trim('\'', '"')
+        if (oldMessage.isNotBlank() && TIME_VALUE_REGEX.matches(clean) && TIME_IN_TEXT_REGEX.containsMatchIn(oldMessage)) {
+            return TIME_IN_TEXT_REGEX.replaceFirst(oldMessage, clean)
+        }
+        return clean
+    }
 
     fun isBlockedText(text: String): Boolean = SENSITIVE_TEXT_REGEX.containsMatchIn(text)
 
@@ -99,6 +126,11 @@ object SafetyGuard {
         if (text.isNullOrBlank()) return false
         return Regex("""\b(otp|cvv|pin|enter\s+password|upi\s+pin|enter\s+mpin|bank\s+account)\b""", RegexOption.IGNORE_CASE)
             .containsMatchIn(text)
+    }
+
+    fun isDestructiveClickLabel(label: String?): Boolean {
+        if (label.isNullOrBlank()) return false
+        return DESTRUCTIVE_CLICK_REGEX.containsMatchIn(label.trim())
     }
 
     fun newActionId(): String = UUID.randomUUID().toString()
@@ -120,7 +152,10 @@ class PendingActionStore(
         intent: String,
         paramsJson: String,
         riskLevel: RiskLevel,
-        summary: String
+        summary: String,
+        recipientName: String = "",
+        phoneNumber: String = "",
+        draftMessage: String = ""
     ): PendingAction {
         val now = clockMs()
         val id = actionId?.takeIf { it.isNotBlank() } ?: SafetyGuard.newActionId()
@@ -131,7 +166,10 @@ class PendingActionStore(
             riskLevel = riskLevel,
             summary = summary,
             expiresAtMs = now + ttlMs,
-            used = false
+            used = false,
+            recipientName = recipientName,
+            phoneNumber = phoneNumber,
+            draftMessage = draftMessage
         )
         current = action
         return action
@@ -174,5 +212,66 @@ class PendingActionStore(
         val old = current
         current = null
         return old
+    }
+}
+
+/**
+ * Lightweight client-side session memory tracker (5-minute TTL, last 5 turns).
+ * Sent as `client_context` so a backend restart doesn't break an in-progress conversation,
+ * and checked locally so stale memory never triggers destructive actions.
+ */
+class SessionMemoryTracker(
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val ttlMs: Long = SafetyGuard.SESSION_TTL_MS,
+    private val maxTurns: Int = 5
+) {
+    private val turns = ArrayDeque<String>()
+    private var activeTask: ActiveTaskContext? = null
+
+    @Synchronized
+    fun recordTurn(userText: String, task: ActiveTaskContext?) {
+        val now = clockMs()
+        if (turns.size >= maxTurns) turns.removeFirst()
+        turns.addLast(userText.take(120))
+        if (task != null) {
+            activeTask = task.copy(timestampMs = now)
+        }
+    }
+
+    @Synchronized
+    fun updateActiveTask(task: ActiveTaskContext?) {
+        activeTask = task?.copy(timestampMs = clockMs())
+    }
+
+    @Synchronized
+    fun getFreshContext(): ActiveTaskContext? {
+        val task = activeTask ?: return null
+        if (clockMs() - task.timestampMs > ttlMs) {
+            activeTask = null
+            turns.clear()
+            return null
+        }
+        return task
+    }
+
+    @Synchronized
+    fun isExpired(): Boolean {
+        val task = activeTask ?: return false
+        return if (clockMs() - task.timestampMs > ttlMs) {
+            activeTask = null
+            turns.clear()
+            true
+        } else {
+            false
+        }
+    }
+
+    @Synchronized
+    fun recentTurns(): List<String> = turns.toList()
+
+    @Synchronized
+    fun clear() {
+        activeTask = null
+        turns.clear()
     }
 }
