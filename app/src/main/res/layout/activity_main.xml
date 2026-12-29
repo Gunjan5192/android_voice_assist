@@ -10,50 +10,98 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:padding="20dp">
+        android:padding="18dp">
 
-        <TextView
-            android:id="@+id/tvState"
-            android:layout_width="wrap_content"
+        <!-- Non-blocking Offline / Backend Unreachable Banner -->
+        <com.google.android.material.card.MaterialCardView
+            android:id="@+id/cardOfflineBanner"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_gravity="center_horizontal"
-            android:paddingHorizontal="14dp"
-            android:paddingVertical="6dp"
-            android:text="Idle"
-            android:textAllCaps="true"
-            android:textSize="12sp"
-            android:textStyle="bold" />
+            android:layout_marginBottom="12dp"
+            android:visibility="gone"
+            app:cardBackgroundColor="#FEF3C7"
+            app:cardCornerRadius="12dp"
+            app:strokeColor="#F59E0B"
+            app:strokeWidth="1dp">
 
+            <TextView
+                android:id="@+id/tvOfflineBanner"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:padding="12dp"
+                android:text="Backend unreachable — using local fast-path mode."
+                android:textColor="#92400E"
+                android:textSize="13sp" />
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- State Badge & Latency -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/tvState"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="#E0E7FF"
+                android:paddingHorizontal="14dp"
+                android:paddingVertical="6dp"
+                android:text="IDLE"
+                android:textAllCaps="true"
+                android:textColor="#1E3A8A"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <View
+                android:layout_width="0dp"
+                android:layout_height="0dp"
+                android:layout_weight="1" />
+
+            <TextView
+                android:id="@+id/tvLatency"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:fontFamily="monospace"
+                android:text=""
+                android:textSize="11sp" />
+        </LinearLayout>
+
+        <!-- Live Partial / Final Transcript -->
         <TextView
             android:id="@+id/tvTranscript"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
+            android:layout_marginTop="14dp"
             android:gravity="center"
             android:text=""
+            android:textColor="#4B5563"
             android:textSize="15sp"
+            android:textStyle="italic"
             android:visibility="gone" />
 
         <TextView
             android:id="@+id/tvStatus"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
+            android:layout_marginTop="10dp"
             android:gravity="center"
-            android:paddingBottom="16dp"
+            android:paddingBottom="14dp"
             android:text="Tap Speak and give a command"
             android:textSize="19sp" />
 
-        <!-- Pending Action Confirmation Card (shown only for CONFIRM_REQUIRED) -->
+        <!-- Pending Action Confirmation Card (Structured Recipient / Number / Draft) -->
         <com.google.android.material.card.MaterialCardView
             android:id="@+id/cardConfirm"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginBottom="16dp"
+            android:layout_marginBottom="14dp"
             android:visibility="gone"
             app:cardCornerRadius="16dp"
-            app:cardElevation="2dp"
-            app:strokeWidth="1dp">
+            app:cardElevation="3dp"
+            app:strokeColor="#8B5CF6"
+            app:strokeWidth="1.5dp">
 
             <LinearLayout
                 android:layout_width="match_parent"
@@ -70,19 +118,46 @@
                     android:textStyle="bold" />
 
                 <TextView
+                    android:id="@+id/tvConfirmRecipient"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:textSize="14sp"
+                    android:textStyle="bold"
+                    android:visibility="gone" />
+
+                <TextView
+                    android:id="@+id/tvConfirmNumber"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:fontFamily="monospace"
+                    android:textSize="13sp"
+                    android:visibility="gone" />
+
+                <TextView
+                    android:id="@+id/tvConfirmMessage"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:background="#F3F4F6"
+                    android:padding="10dp"
+                    android:textSize="14sp"
+                    android:visibility="gone" />
+
+                <TextView
                     android:id="@+id/tvConfirmSummary"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
-                    android:textSize="15sp" />
+                    android:textSize="14sp" />
 
                 <TextView
                     android:id="@+id/tvConfirmTimer"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
-                    android:text="Expires in 20s"
-                    android:textSize="13sp" />
+                    android:text="Expires in 20s • Say 'yes send it', 'change it to ...', or 'cancel'"
+                    android:textSize="12sp" />
 
                 <LinearLayout
                     android:layout_width="match_parent"
@@ -110,7 +185,48 @@
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Primary Controls -->
+        <!-- Contact Disambiguation Card -->
+        <com.google.android.material.card.MaterialCardView
+            android:id="@+id/cardDisambiguation"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="14dp"
+            android:visibility="gone"
+            app:cardCornerRadius="16dp"
+            app:cardElevation="2dp"
+            app:strokeColor="#3B82F6"
+            app:strokeWidth="1dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="14dp">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Multiple contacts found"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:text="Say 'the first one' / the full name, or tap below:"
+                    android:textSize="12sp" />
+
+                <LinearLayout
+                    android:id="@+id/layoutDisambiguationChoices"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="vertical" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- Primary Voice Controls -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -139,39 +255,84 @@
                 android:textSize="16sp" />
         </LinearLayout>
 
-        <!-- Accessibility Status -->
+        <!-- Floating Bubble & Readiness Shortcuts -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/btnToggleBubble"
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="6dp"
+                android:layout_weight="1"
+                android:text="Start Bubble" />
+
+            <Button
+                android:id="@+id/btnOpenReadiness"
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:layout_weight="1"
+                android:text="Readiness" />
+        </LinearLayout>
+
+        <!-- Compact System Summary -->
         <TextView
             android:id="@+id/tvAccessibilityStatus"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="20dp"
+            android:layout_marginTop="16dp"
             android:text="WhatsApp Auto-Send Accessibility: Off"
             android:textSize="13sp" />
 
-        <Button
-            android:id="@+id/btnEnableAccessibility"
-            style="@style/Widget.Material3.Button.TextButton"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="Open Accessibility Settings" />
-
-        <!-- Recent Audit Log -->
         <TextView
+            android:id="@+id/tvBackendSummary"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
-            android:text="Recent Activity Log"
-            android:textSize="14sp"
-            android:textStyle="bold" />
+            android:layout_marginTop="4dp"
+            android:text="Backend: Checking..."
+            android:textSize="12sp" />
+
+        <!-- Recent Audit Log -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="18dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Command History &amp; Audit Log"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/btnClearAudit"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Clear" />
+        </LinearLayout>
 
         <TextView
             android:id="@+id/tvAuditLog"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
+            android:layout_marginTop="4dp"
+            android:background="#F9FAFB"
             android:fontFamily="monospace"
+            android:lineSpacingExtra="3dp"
+            android:padding="10dp"
             android:text="No actions logged yet."
-            android:textSize="12sp" />
+            android:textSize="11.5sp" />
 
     </LinearLayout>
 </ScrollView>

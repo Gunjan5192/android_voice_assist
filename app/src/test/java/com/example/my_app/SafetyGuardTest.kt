@@ -59,15 +59,40 @@ class SafetyGuardTest {
         assertTrue(SafetyGuard.isCancelPhrase("never mind!"))
         assertTrue(SafetyGuard.isCancelPhrase("stop"))
         assertTrue(SafetyGuard.isConfirmPhrase("Yes"))
+        assertTrue(SafetyGuard.isConfirmPhrase("Yes, send it"))
         assertTrue(SafetyGuard.isConfirmPhrase("Send it"))
         assertTrue(SafetyGuard.isEditPhrase("change it to I'll be late"))
+        assertEquals("8:30", SafetyGuard.extractEditValue("change it to 8:30"))
+        assertEquals("I'll be home at 8:30", SafetyGuard.applySmartEdit("I'll be home at 8", "8:30"))
+        assertEquals("Running late", SafetyGuard.applySmartEdit("I'll be home at 8", "Running late"))
         assertTrue(SafetyGuard.isBlockedText("send 500 via UPI to Rahul"))
         assertTrue(SafetyGuard.isBlockedText("read my OTP"))
         assertTrue(SafetyGuard.isBlockedText("uninstall WhatsApp"))
         assertTrue(SafetyGuard.isBlockedSetting("factory_reset"))
         assertFalse(SafetyGuard.isBlockedSetting("wifi"))
         assertTrue(SafetyGuard.isAccessibilityPackageAllowed("com.whatsapp"))
+        assertTrue(SafetyGuard.isAccessibilityPackageAllowed("com.whatsapp.w4b"))
         assertFalse(SafetyGuard.isAccessibilityPackageAllowed("com.google.android.apps.nbu.paisa.user"))
         assertTrue(SafetyGuard.isSensitiveScreenText("Please enter your UPI PIN"))
+    }
+
+    @Test
+    fun sessionMemoryTracker_expiresAfter5MinutesAndKeepsLast5Turns() {
+        var now = 10_000L
+        val tracker = SessionMemoryTracker(clockMs = { now }, ttlMs = SafetyGuard.SESSION_TTL_MS, maxTurns = 5)
+
+        for (i in 1..6) {
+            tracker.recordTurn("turn $i", ActiveTaskContext(lastIntent = "whatsapp_send", lastRecipient = "Mom"))
+        }
+        assertEquals(5, tracker.recentTurns().size)
+        assertEquals("turn 2", tracker.recentTurns().first())
+        assertNotNull(tracker.getFreshContext())
+        assertFalse(tracker.isExpired())
+
+        // Advance past 5-minute TTL
+        now += SafetyGuard.SESSION_TTL_MS + 1L
+        assertTrue(tracker.isExpired())
+        assertNull(tracker.getFreshContext())
+        assertTrue(tracker.recentTurns().isEmpty())
     }
 }
