@@ -21,8 +21,8 @@ object BackendClient {
         .connectionPool(ConnectionPool(4, 2, TimeUnit.MINUTES))
         .retryOnConnectionFailure(true)
         .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .writeTimeout(8, TimeUnit.SECONDS)
         .build()
 
     private val healthClient: OkHttpClient = httpClient.newBuilder()
@@ -156,7 +156,9 @@ object BackendClient {
                 val so = stepsArr.optJSONObject(i) ?: continue
                 val si = so.optString("intent").trim()
                 if (si.isNotEmpty()) {
-                    add(ActionStep(si, so.optJSONObject("params") ?: JSONObject()))
+                    val waitMs = if (so.has("wait_ms") && !so.isNull("wait_ms")) so.optLong("wait_ms") else null
+                    val reqCheck = so.optBoolean("requires_screen_check", false)
+                    add(ActionStep(si, so.optJSONObject("params") ?: JSONObject(), waitMs = waitMs, requiresScreenCheck = reqCheck))
                 }
             }
         }
@@ -201,6 +203,36 @@ object BackendClient {
             .build()
         runCatching {
             httpClient.newCall(req).execute().close()
+        }
+    }
+
+    /** Calls POST /agent/plan to predict fast ordered steps before reading any screen. */
+    fun agentPlan(baseUrl: String, request: AgentPlanRequest): AgentPlanResponse {
+        val req = Request.Builder()
+            .url("${baseUrl.trimEnd('/')}/agent/plan")
+            .post(request.toJson().toString().toRequestBody(JSON_MEDIA))
+            .build()
+        httpClient.newCall(req).execute().use { res ->
+            val raw = res.body?.string().orEmpty()
+            if (!res.isSuccessful) {
+                throw IllegalStateException("HTTP ${res.code}: ${raw.take(200)}")
+            }
+            return AgentPlanResponse.fromJson(JSONObject(raw))
+        }
+    }
+
+    /** Calls POST /agent/step for one closed-loop Observe -> Verify -> Plan -> Act turn. */
+    fun agentStep(baseUrl: String, request: AgentStepRequest): AgentStepResponse {
+        val req = Request.Builder()
+            .url("${baseUrl.trimEnd('/')}/agent/step")
+            .post(request.toJson().toString().toRequestBody(JSON_MEDIA))
+            .build()
+        httpClient.newCall(req).execute().use { res ->
+            val raw = res.body?.string().orEmpty()
+            if (!res.isSuccessful) {
+                throw IllegalStateException("HTTP ${res.code}: ${raw.take(200)}")
+            }
+            return AgentStepResponse.fromJson(JSONObject(raw))
         }
     }
 }

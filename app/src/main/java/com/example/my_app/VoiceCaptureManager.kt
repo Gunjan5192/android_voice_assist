@@ -13,22 +13,24 @@ import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
-import java.util.Locale
+import android.util.Log
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Resilient, leak-free SpeechRecognizer wrapper engineered for repeated floating-bubble use:
- * - Prevents Android's 2–3 session SpeechRecognizer wedge bug by recreating the recognizer cleanly
- *   after errors or every 3 completed sessions.
- * - Uses a session generation counter + explicit retry runnable so stale callbacks from a previous
- *   command can never abort or hijack a new listening session.
- * - Keeps en-IN + EXTRA_PREFER_OFFLINE=false + EXTRA_MAX_RESULTS=5 for Indian names/Hinglish accuracy.
- * - Manages transient audio focus & Bluetooth headset mic cleanly without leaking SCO state.
+ * Clean, snappy single-shot SpeechRecognizer wrapper (restored to pre-stitching behavior for max accuracy):
+ * - Strictly enforces Looper.getMainLooper() for create, startListening, cancel, and destroy.
+ * - Uses en-IN cloud recognition (`EXTRA_PREFER_OFFLINE = false`) + top 5 hypotheses.
+ * - Logs every RecognitionListener callback + human-readable error code name to Logcat ("VoiceCapture").
+ * - Recreates SpeechRecognizer on ERROR_CLIENT, ERROR_RECOGNIZER_BUSY, or every 3 completed sessions.
+ * - Requests AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE on start and abandons it in onResults / onError.
+ * - Enforces >=250ms quiet gap after TTS stops before opening the mic.
+ * - Debounces duplicate onResults per session so one utterance never fires twice.
  */
 class VoiceCaptureManager(
     context: Context,
-    private val completeSilenceMs: Long = 1250L,
-    private val possiblyCompleteSilenceMs: Long = 950L,
+    private val completeSilenceMs: Long = DEFAULT_COMPLETE_SILENCE_MS,
+    private val possiblyCompleteSilenceMs: Long = DEFAULT_POSSIBLY_COMPLETE_SILENCE_MS,
+    private val minimumLengthMs: Long = DEFAULT_MINIMUM_LENGTH_MS,
     private val callback: Callback
 ) {
 
@@ -39,6 +41,7 @@ class VoiceCaptureManager(
         fun onFinalResult(text: String, hypotheses: List<String> = listOf(text))
         fun onError(errorCode: Int, message: String, recovering: Boolean)
         fun onRmsChanged(rmsdB: Float) {}
+        fun onBackgroundMicBlocked(errorCode: Int) {}
     }
 
     private val appContext = context.applicationContext
@@ -52,6 +55,7 @@ class VoiceCaptureManager(
     private var commDeviceActive = false
 
     private val sessionGen = AtomicInteger(0)
+    private val lastDispatchedGen = AtomicInteger(-1)
     private var pendingRunnable: Runnable? = null
     private var completedSessionsSinceRecreate = 0
     private var needsRecreateNext = false
@@ -68,16 +72,16 @@ class VoiceCaptureManager(
     private var maxNoMatchRetries = 0
     private var isDestroyed = false
 
-    private val preferredLanguageTag: String
-        get() {
-            val deviceLang = Locale.getDefault().toLanguageTag()
-            return if (deviceLang.isBlank() || deviceLang.equals("und", ignoreCase = true)) "en-IN" else "en-IN"
-        }
-
     private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { change ->
+        Log.d(TAG, "onAudioFocusChange=$change")
         if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
             if (isListening) cancel()
         }
+    }
+
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) block()
+        else mainHandler.post(block)
     }
 
     private fun clearPendingRunnable() {
@@ -97,9 +101,11 @@ class VoiceCaptureManager(
         mainHandler.postDelayed(r, delayMs)
     }
 
-    private fun ensureRecognizer(): SpeechRecognizer {
+    private fun ensureRecognizerOnMain(): SpeechRecognizer {
+        check(Looper.myLooper() == Looper.getMainLooper()) { "SpeechRecognizer must run on main thread" }
         if (needsRecreateNext || completedSessionsSinceRecreate >= 3) {
-            destroyRecognizerOnly()
+            Log.d(TAG, "Recreating SpeechRecognizer (needsRecreate=$needsRecreateNext, count=$completedSessionsSinceRecreate)")
+            destroyRecognizerOnlyOnMain()
             needsRecreateNext = false
             completedSessionsSinceRecreate = 0
         }
@@ -111,7 +117,7 @@ class VoiceCaptureManager(
         return created
     }
 
-    private fun destroyRecognizerOnly() {
+    private fun destroyRecognizerOnlyOnMain() {
         val old = speechRecognizer
         speechRecognizer = null
         if (old != null) {
@@ -120,31 +126,38 @@ class VoiceCaptureManager(
         }
     }
 
-    fun startListening(autoRetryNoMatchCount: Int = 0) {
+    fun startListening(autoRetryNoMatchCount: Int = 0, delayMs: Long = 0L) {
         if (isDestroyed) return
         val gen = sessionGen.incrementAndGet()
         clearPendingRunnable()
-        mainHandler.post {
-            if (isDestroyed || sessionGen.get() != gen) return@post
-            if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
-                callback.onError(SpeechRecognizer.ERROR_CLIENT, "Speech unavailable.", recovering = false)
-                return@post
+        val launchBlock = {
+            if (!isDestroyed && sessionGen.get() == gen) {
+                if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
+                    Log.e(TAG, "SpeechRecognizer.isRecognitionAvailable == false")
+                    callback.onError(SpeechRecognizer.ERROR_CLIENT, "Speech unavailable.", recovering = false)
+                } else {
+                    pausedForTts = false
+                    maxNoMatchRetries = autoRetryNoMatchCount
+                    noMatchRetryCount = 0
+                    busyRetryCount = 0
+                    startListeningInternalOnMain(gen)
+                }
             }
-            pausedForTts = false
-            maxNoMatchRetries = autoRetryNoMatchCount
-            noMatchRetryCount = 0
-            busyRetryCount = 0
-            startListeningInternal(gen)
+        }
+        if (delayMs > 0L) {
+            postDelayedScoped(delayMs, gen, launchBlock)
+        } else {
+            runOnMain(launchBlock)
         }
     }
 
-    private fun startListeningInternal(gen: Int) {
+    private fun startListeningInternalOnMain(gen: Int) {
         if (isDestroyed || pausedForTts || sessionGen.get() != gen) return
         acquireAudioFocusAndBluetooth()
-        val recognizer = ensureRecognizer()
+        val recognizer = ensureRecognizerOnMain()
         runCatching { recognizer.cancel() }
 
-        val lang = preferredLanguageTag
+        val lang = "en-IN"
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang)
@@ -154,18 +167,22 @@ class VoiceCaptureManager(
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, completeSilenceMs)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, possiblyCompleteSilenceMs)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 600L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, minimumLengthMs)
         }
 
+        Log.d(TAG, "startListening(gen=$gen, lang=$lang, completeMs=$completeSilenceMs)")
         try {
             recognizer.startListening(intent)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "startListening threw ${e.javaClass.simpleName}: ${e.message}; recreating")
             needsRecreateNext = true
-            runCatching { ensureRecognizer().startListening(intent) }.onFailure {
+            runCatching { ensureRecognizerOnMain().startListening(intent) }.onFailure { err ->
+                Log.e(TAG, "Retry startListening failed: ${err.message}")
                 releaseAudioFocusAndBluetooth()
                 isListening = false
                 needsRecreateNext = true
                 callback.onError(SpeechRecognizer.ERROR_CLIENT, "Could not start mic.", recovering = false)
+                callback.onBackgroundMicBlocked(SpeechRecognizer.ERROR_CLIENT)
             }
         }
     }
@@ -174,27 +191,25 @@ class VoiceCaptureManager(
         pausedForTts = true
         sessionGen.incrementAndGet()
         clearPendingRunnable()
-        mainHandler.post {
+        runOnMain {
             isListening = false
             runCatching { speechRecognizer?.cancel() }
             releaseAudioFocusAndBluetooth()
         }
     }
 
+    /** Always waits 250ms after TTS finishes/stops so the mic never captures speaker echo. */
     fun resumeAfterTts(shouldListenNow: Boolean) {
         pausedForTts = false
         if (shouldListenNow && !isDestroyed) {
-            val gen = sessionGen.incrementAndGet()
-            postDelayedScoped(160L, gen) {
-                startListening(autoRetryNoMatchCount = 1)
-            }
+            startListening(autoRetryNoMatchCount = 1, delayMs = TTS_MIC_GAP_MS)
         }
     }
 
     fun cancel() {
         sessionGen.incrementAndGet()
         clearPendingRunnable()
-        mainHandler.post {
+        runOnMain {
             isListening = false
             runCatching { speechRecognizer?.cancel() }
             releaseAudioFocusAndBluetooth()
@@ -206,9 +221,11 @@ class VoiceCaptureManager(
         pausedForTts = true
         sessionGen.incrementAndGet()
         clearPendingRunnable()
-        destroyRecognizerOnly()
-        isListening = false
-        releaseAudioFocusAndBluetooth()
+        runOnMain {
+            destroyRecognizerOnlyOnMain()
+            isListening = false
+            releaseAudioFocusAndBluetooth()
+        }
     }
 
     private fun acquireAudioFocusAndBluetooth() {
@@ -234,6 +251,7 @@ class VoiceCaptureManager(
                 )
             }
             hasAudioFocus = (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+            Log.d(TAG, "requestAudioFocus granted=$hasAudioFocus")
         }
 
         runCatching {
@@ -283,11 +301,13 @@ class VoiceCaptureManager(
                 }
             }
             hasAudioFocus = false
+            Log.d(TAG, "abandonAudioFocus")
         }
     }
 
     private val listener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
+            Log.d(TAG, "onReadyForSpeech")
             if (pausedForTts || isDestroyed) {
                 cancel()
                 return
@@ -297,7 +317,9 @@ class VoiceCaptureManager(
             callback.onReadyForSpeech()
         }
 
-        override fun onBeginningOfSpeech() {}
+        override fun onBeginningOfSpeech() {
+            Log.d(TAG, "onBeginningOfSpeech")
+        }
 
         override fun onRmsChanged(rmsdB: Float) {
             if (!pausedForTts && isListening) callback.onRmsChanged(rmsdB)
@@ -306,11 +328,14 @@ class VoiceCaptureManager(
         override fun onBufferReceived(buffer: ByteArray?) {}
 
         override fun onEndOfSpeech() {
+            Log.d(TAG, "onEndOfSpeech")
             isListening = false
             if (!pausedForTts && !isDestroyed) callback.onEndOfSpeech()
         }
 
         override fun onError(error: Int) {
+            val errorName = errorCodeName(error)
+            Log.w(TAG, "onError: $errorName ($error) pausedForTts=$pausedForTts destroyed=$isDestroyed")
             isListening = false
             val gen = sessionGen.get()
             if (pausedForTts || isDestroyed) {
@@ -321,26 +346,29 @@ class VoiceCaptureManager(
             when (error) {
                 SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
                 SpeechRecognizer.ERROR_CLIENT -> {
-                    if (busyRetryCount < 2) {
+                    if (busyRetryCount < 1) {
                         busyRetryCount++
                         needsRecreateNext = true
                         callback.onError(error, "Resetting mic...", recovering = true)
-                        postDelayedScoped(220L * busyRetryCount, gen) {
-                            startListeningInternal(gen)
-                        }
+                        postDelayedScoped(250L, gen) { startListeningInternalOnMain(gen) }
                         return
                     }
                     releaseAudioFocusAndBluetooth()
-                    callback.onError(error, "Mic busy.", recovering = false)
+                    callback.onError(error, "Mic busy ($errorName).", recovering = false)
+                    callback.onBackgroundMicBlocked(error)
+                }
+                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS,
+                SpeechRecognizer.ERROR_AUDIO -> {
+                    releaseAudioFocusAndBluetooth()
+                    callback.onError(error, friendlyErrorMessage(error), recovering = false)
+                    callback.onBackgroundMicBlocked(error)
                 }
                 SpeechRecognizer.ERROR_NO_MATCH,
                 SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
                     if (noMatchRetryCount < maxNoMatchRetries) {
                         noMatchRetryCount++
                         callback.onError(error, "Listening...", recovering = true)
-                        postDelayedScoped(180L, gen) {
-                            startListeningInternal(gen)
-                        }
+                        postDelayedScoped(180L, gen) { startListeningInternalOnMain(gen) }
                         return
                     }
                     releaseAudioFocusAndBluetooth()
@@ -357,7 +385,6 @@ class VoiceCaptureManager(
             isListening = false
             completedSessionsSinceRecreate++
             releaseAudioFocusAndBluetooth()
-            if (pausedForTts || isDestroyed) return
             val all = results
                 ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 ?.map { it.trim() }
@@ -365,6 +392,13 @@ class VoiceCaptureManager(
                 ?.distinct()
                 ?.take(5)
                 .orEmpty()
+            Log.d(TAG, "onResults: $all")
+            if (pausedForTts || isDestroyed) return
+            val currentGen = sessionGen.get()
+            if (lastDispatchedGen.getAndSet(currentGen) == currentGen) {
+                Log.w(TAG, "Ignoring duplicate onResults for gen=$currentGen")
+                return
+            }
             val primary = all.firstOrNull().orEmpty()
             if (primary.isEmpty()) {
                 callback.onError(SpeechRecognizer.ERROR_NO_MATCH, "Didn't catch that.", recovering = false)
@@ -374,14 +408,14 @@ class VoiceCaptureManager(
         }
 
         override fun onPartialResults(partialResults: Bundle?) {
-            if (pausedForTts || isDestroyed) return
             val partial = partialResults
                 ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 ?.firstOrNull()
                 ?.trim()
                 .orEmpty()
             if (partial.isNotEmpty()) {
-                callback.onPartialResult(partial)
+                Log.d(TAG, "onPartialResults: $partial")
+                if (!pausedForTts && !isDestroyed) callback.onPartialResult(partial)
             }
         }
 
@@ -395,6 +429,27 @@ class VoiceCaptureManager(
         SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Speech network error."
         SpeechRecognizer.ERROR_SERVER -> "Speech server error."
         SpeechRecognizer.ERROR_CLIENT -> "Mic reset."
-        else -> "Speech error ($error)."
+        else -> "Speech error (${errorCodeName(error)})."
+    }
+
+    companion object {
+        const val TAG = "VoiceCapture"
+        const val TTS_MIC_GAP_MS = 250L
+        const val DEFAULT_COMPLETE_SILENCE_MS = 1200L
+        const val DEFAULT_POSSIBLY_COMPLETE_SILENCE_MS = 900L
+        const val DEFAULT_MINIMUM_LENGTH_MS = 600L
+
+        fun errorCodeName(error: Int): String = when (error) {
+            SpeechRecognizer.ERROR_AUDIO -> "ERROR_AUDIO"
+            SpeechRecognizer.ERROR_CLIENT -> "ERROR_CLIENT"
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "ERROR_INSUFFICIENT_PERMISSIONS"
+            SpeechRecognizer.ERROR_NETWORK -> "ERROR_NETWORK"
+            SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "ERROR_NETWORK_TIMEOUT"
+            SpeechRecognizer.ERROR_NO_MATCH -> "ERROR_NO_MATCH"
+            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "ERROR_RECOGNIZER_BUSY"
+            SpeechRecognizer.ERROR_SERVER -> "ERROR_SERVER"
+            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "ERROR_SPEECH_TIMEOUT"
+            else -> "ERROR_UNKNOWN_$error"
+        }
     }
 }

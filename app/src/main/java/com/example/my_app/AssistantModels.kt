@@ -36,7 +36,9 @@ enum class PermissionStatus {
 
 data class ActionStep(
     val intent: String,
-    val params: JSONObject
+    val params: JSONObject,
+    val waitMs: Long? = null,
+    val requiresScreenCheck: Boolean = false
 )
 
 data class ScreenNodeSnapshot(

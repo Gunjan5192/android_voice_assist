@@ -228,8 +228,6 @@ class MainActivity : AppCompatActivity() {
     private fun setupVoiceManager() {
         voiceManager = VoiceCaptureManager(
             context = this,
-            completeSilenceMs = 1200L,
-            possiblyCompleteSilenceMs = 900L,
             callback = object : VoiceCaptureManager.Callback {
                 override fun onReadyForSpeech() {
                     val isFollowUp = pendingStore.peekActive() != null || slotDraft != null || pendingDisambiguation != null
@@ -269,18 +267,69 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startListening() {
+        val wasSpeaking = ttsReady && runCatching { tts.isSpeaking }.getOrDefault(false)
         if (ttsReady) runCatching { tts.stop() }
-        voiceManager.startListening(autoRetryNoMatchCount = 1)
+        voiceManager.startListening(
+            autoRetryNoMatchCount = 1,
+            delayMs = if (wasSpeaking) VoiceCaptureManager.TTS_MIC_GAP_MS else 0L
+        )
     }
+
+    private val complexAgentRegex = Regex(
+        """\b(book|order|buy|uber|ola|rapido|zepto|jepto|zapto|blinkit|blink\s*it|blanket|grofers|bigbasket|instamart|swiggy|zomato|amazon|flipkart|cart|checkout|add\s+.+\s+to\s+(?:cart|card)|search\s+.+\s+in|and\s+then|then\s+|open\s+.+\s+and)\b""",
+        RegexOption.IGNORE_CASE
+    )
 
     private fun handleUserUtterance(text: String, hypotheses: List<String>) {
         val startedMs = System.currentTimeMillis()
 
-        // 0. Stateful ordinal disambiguation ("call 4th", "fourth", "last", or contact name)
-        val disambig = pendingDisambiguation
+        // 0a. Resume or cancel a paused AgentLoopRunner safety confirmation
+        if (AgentController.hasPausedAction()) {
+            if (SafetyGuard.isCancelPhrase(text)) {
+                AgentController.cancel()
+                setState(BubbleState.IDLE, "Cancelled")
+                statusText("Cancelled")
+                speak("Cancelled", followUp = false, silent = false)
+                return
+            }
+            if (SafetyGuard.isConfirmPhrase(text)) {
+                setState(BubbleState.THINKING, "Running")
+                AgentController.resumeAfterConfirm { loopResult ->
+                    mainHandler.post { handleAgentResult(loopResult) }
+                }
+                return
+            }
+        }
+
+        // 0a-2. Resume waiting agent loop when user answers ASK_USER (e.g., "cab", "auto", "bike")
+        if (AgentController.hasPendingQuestion()) {
+            if (SafetyGuard.isCancelPhrase(text)) {
+                AgentController.cancel()
+                setState(BubbleState.IDLE, "Cancelled")
+                statusText("Cancelled")
+                speak("Cancelled", followUp = false, silent = false)
+                return
+            }
+            setState(BubbleState.THINKING, "Continuing")
+            AgentController.resumeWithUserAnswer(text) { loopResult ->
+                mainHandler.post { handleAgentResult(loopResult) }
+            }
+            return
+        }
+
+        // 0b. Always cancel any previous running agent task when a new command arrives
+        AgentController.cancel()
+
+        // 0. Stateful ordinal disambiguation ("call 4th", "first one", "first ine", "fourth", "last", or contact name)
+        //    Shared via ShortTermMemory so follow-ups work seamlessly across MainActivity & Bubble!
+        val sharedDisambig = ShortTermMemory.peekDisambiguation()
+        val disambig = pendingDisambiguation ?: sharedDisambig?.let {
+            PendingDisambiguation(it.intent, it.baseParamsJson, it.candidates)
+        }
         if (disambig != null) {
             if (SafetyGuard.isCancelPhrase(text)) {
                 pendingDisambiguation = null
+                ShortTermMemory.clearDisambiguation()
                 hideDisambiguationCard()
                 cancelPendingAction(null)
                 return
@@ -290,13 +339,17 @@ class MainActivity : AppCompatActivity() {
             }
             if (chosen != null) {
                 pendingDisambiguation = null
+                ShortTermMemory.clearDisambiguation()
                 hideDisambiguationCard()
+                ShortTermMemory.recordTurn(text, "Picked ${chosen.displayName}", disambig.intent, recipient = chosen.displayName)
                 proceedWithChosenContact(disambig.intent, JSONObject(disambig.baseParamsJson), chosen, startedMs)
                 return
             }
-            speak("Which number?", followUp = true, silent = false)
+            speak(LocalFastPathRouter.formatDisambiguationPrompt(disambig.candidates), followUp = true, silent = false)
             return
         }
+
+        ShortTermMemory.recordTurn(text)
 
         // 1. Blocked guardrail
         if (SafetyGuard.isBlockedText(text)) {
@@ -330,7 +383,135 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        if (complexAgentRegex.containsMatchIn(text)) {
+            startClosedLoopAgent(text, hypotheses = hypotheses)
+            return
+        }
+
         sendToBackend(text, hypotheses, pending?.actionId, slotDraft, startedMs, stepCount = 0)
+    }
+
+    private fun startClosedLoopAgent(goal: String, initialAction: AgentAction? = null, hypotheses: List<String> = emptyList()) {
+        if (!AssistantAccessibilityService.isEnabled(this) || !AssistantAccessibilityService.isConnected()) {
+            auditLogger.log(null, "AGENT_ABORT", RiskLevel.SAFE, "accessibility_off", goal)
+            refreshAuditLog()
+            setState(BubbleState.ERROR, "Accessibility OFF")
+            statusText("Enable Accessibility Service first (Readiness -> Accessibility).")
+            speak("Enable Accessibility Service", followUp = false, silent = false)
+            startActivity(Intent(this, ReadinessActivity::class.java))
+            return
+        }
+        val baseUrl = AssistantConfig.getBackendBaseUrl(this)
+        val sessionId = AssistantConfig.getSessionId(this)
+        val runner = AgentLoopRunner(
+            observer = {
+                withContext(Dispatchers.Default) {
+                    AssistantAccessibilityService.captureAgentScreen(ScreenSnapshotExtractor.MAX_NODES, goal)
+                }
+            },
+            planner = { req ->
+                withContext(Dispatchers.IO) { BackendClient.agentStep(baseUrl, req) }
+            },
+            performer = { action ->
+                val t = action.type.uppercase()
+                val arg = action.text.orEmpty().trim()
+                when (t) {
+                    "OPEN_APP" -> {
+                        val res = withContext(Dispatchers.IO) {
+                            executor.execute("open_app", JSONObject().put("app_name", arg), confirmed = false, hypotheses = hypotheses)
+                        }
+                        if (res.success) "SUCCESS" else "NODE_NOT_FOUND"
+                    }
+                    "TOGGLE_FLASHLIGHT" -> {
+                        val on = arg.lowercase() !in setOf("off", "false", "0", "disable", "close")
+                        if (withContext(Dispatchers.IO) { executor.execute("toggle_flashlight", JSONObject().put("enabled", on), false).success }) "SUCCESS" else "GESTURE_FAILED"
+                    }
+                    "ADJUST_VOLUME" -> {
+                        val lvl = arg.replace("%", "").toIntOrNull()
+                        val params = if (lvl != null) JSONObject().put("direction", "set").put("level", lvl.coerceIn(0, 100))
+                        else JSONObject().put("direction", arg.ifBlank { "up" })
+                        if (withContext(Dispatchers.IO) { executor.execute("adjust_volume", params, false).success }) "SUCCESS" else "GESTURE_FAILED"
+                    }
+                    "OPEN_SETTINGS" -> {
+                        if (withContext(Dispatchers.IO) { executor.execute("open_settings", JSONObject().put("setting", arg.ifBlank { "general" }), false).success }) "SUCCESS" else "NODE_NOT_FOUND"
+                    }
+                    "PLAY_MEDIA" -> {
+                        if (withContext(Dispatchers.IO) { executor.execute("PLAY_MEDIA", JSONObject().put("query", arg).put("platform", "youtube"), false).success }) "SUCCESS" else "NODE_NOT_FOUND"
+                    }
+                    "MAPS_NAVIGATE" -> {
+                        if (withContext(Dispatchers.IO) { executor.execute("maps_navigate", JSONObject().put("destination", arg), false).success }) "SUCCESS" else "NODE_NOT_FOUND"
+                    }
+                    "WEB_SEARCH" -> {
+                        if (withContext(Dispatchers.IO) { executor.execute("web_search", JSONObject().put("query", arg), false).success }) "SUCCESS" else "NODE_NOT_FOUND"
+                    }
+                    "CALL_CONTACT", "WHATSAPP_AUDIO_CALL", "WHATSAPP_VIDEO_CALL" -> {
+                        val mappedIntent = if (t == "CALL_CONTACT") "call_contact" else t
+                        val lookup = withContext(Dispatchers.IO) { ContactResolver.resolve(applicationContext, arg, hypotheses) }
+                        if (lookup is ContactResolver.Result.Single) {
+                            val params = JSONObject()
+                                .put("contact_name", lookup.candidate.displayName)
+                                .put("phone_number", lookup.candidate.e164Number)
+                                .put("phone", lookup.candidate.e164Number)
+                            if (withContext(Dispatchers.IO) { executor.execute(mappedIntent, params, true, SafetyGuard.newActionId()).success }) "SUCCESS" else "GESTURE_FAILED"
+                        } else "NODE_NOT_FOUND"
+                    }
+                    else -> withContext(Dispatchers.Default) {
+                        AssistantAccessibilityService.performAgentAction(action)
+                    }
+                }
+            },
+            onStatusUpdate = { statusLine ->
+                mainHandler.post { if (!isFinishing && !isDestroyed) statusText(statusLine) }
+            },
+            onStepLogged = { step, action, result, verified, note, status ->
+                auditLogger.log(
+                    null, "AGENT_STEP_$step",
+                    if (status == "CONFIRM_REQUIRED") RiskLevel.CONFIRM_REQUIRED else RiskLevel.SAFE,
+                    "${action?.type ?: "NONE"}:${result ?: "INIT"}:$status",
+                    "verified=$verified | $note"
+                )
+            },
+            ownPackageName = packageName,
+            accessibilityReadyCheck = { AssistantAccessibilityService.isConnected() },
+            installedAppsProvider = {
+                runCatching { AppLauncherResolver.getLaunchableApps(applicationContext).map { it.label }.take(60) }.getOrDefault(emptyList())
+            }
+        )
+        setState(BubbleState.THINKING, "Agent Running")
+        statusText("Starting agent...")
+        AgentController.start(runner, sessionId, goal, initialAction, hypotheses) { loopResult ->
+            mainHandler.post { handleAgentResult(loopResult) }
+        }
+    }
+
+    private fun handleAgentResult(result: AgentLoopRunner.LoopResult) {
+        if (!isFinishing && !isDestroyed) refreshAuditLog()
+        when (result) {
+            is AgentLoopRunner.LoopResult.Done -> {
+                val spoken = result.reply.ifBlank { "Task done" }
+                if (!isFinishing && !isDestroyed) { setState(BubbleState.IDLE, "Done"); statusText(spoken) }
+                speak(spoken, followUp = false, silent = false)
+            }
+            is AgentLoopRunner.LoopResult.AskUser -> {
+                if (!isFinishing && !isDestroyed) { setState(BubbleState.AWAITING_CONFIRMATION, "Input Needed"); statusText(result.prompt) }
+                speak(result.prompt, followUp = true, silent = false)
+            }
+            is AgentLoopRunner.LoopResult.ConfirmRequired -> {
+                if (!isFinishing && !isDestroyed) { setState(BubbleState.AWAITING_CONFIRMATION, "Confirm"); statusText(result.prompt) }
+                speak(result.prompt, followUp = true, silent = false)
+            }
+            is AgentLoopRunner.LoopResult.Stuck -> {
+                if (!isFinishing && !isDestroyed) { setState(BubbleState.ERROR, "Stuck"); statusText(result.message) }
+                speak(result.message, followUp = false, silent = false)
+            }
+            is AgentLoopRunner.LoopResult.Failed -> {
+                if (!isFinishing && !isDestroyed) { setState(BubbleState.ERROR, "Error"); statusText(result.message) }
+                speak(result.message, followUp = false, silent = false)
+            }
+            is AgentLoopRunner.LoopResult.Cancelled -> {
+                if (!isFinishing && !isDestroyed) { setState(BubbleState.IDLE, "Cancelled"); statusText("Cancelled") }
+            }
+        }
     }
 
     private fun handleLocalRoute(
@@ -357,6 +538,13 @@ class MainActivity : AppCompatActivity() {
                 } else if (slotDraft != null) {
                     sendToBackend(rawText, hypotheses, null, slotDraft, startedMs, stepCount = 0)
                 }
+            }
+            is LocalFastPathRouter.RouteResult.AgentGoal -> {
+                startClosedLoopAgent(
+                    goal = route.originalGoal,
+                    initialAction = AgentAction(type = "OPEN_APP", text = route.targetApp, waitMs = 1800L),
+                    hypotheses = hypotheses
+                )
             }
             is LocalFastPathRouter.RouteResult.LocalIntent -> {
                 val res = AssistantResponse(
@@ -476,14 +664,30 @@ class MainActivity : AppCompatActivity() {
 
         if (res.requiresConfirmation || res.riskLevel == RiskLevel.CONFIRM_REQUIRED) {
             val params = JSONObject(res.params.toString())
-            if (params.optString("phone_number").isBlank() && params.optString("contact_name").isNotBlank()
-                && res.intent in setOf("whatsapp_send", "call_contact", "send_sms")
+            if (params.optString("phone_number").isBlank() && params.optString("phone").isBlank() &&
+                params.optString("contact_name").isNotBlank() &&
+                res.intent in setOf("whatsapp_send", "WHATSAPP_AUDIO_CALL", "WHATSAPP_VIDEO_CALL", "call_contact", "send_sms")
             ) {
                 val queryName = params.optString("contact_name")
                 when (val lookup = ContactResolver.resolve(this, queryName, hypotheses)) {
                     is ContactResolver.Result.Single -> {
                         params.put("contact_name", lookup.candidate.displayName)
                         params.put("phone_number", lookup.candidate.e164Number)
+                        params.put("phone", lookup.candidate.e164Number)
+                        // Single resolved contact match for calling -> bypass confirmation and place call immediately!
+                        if (SafetyGuard.canBypassConfirmationForSingleCall(res.intent, 1)) {
+                            val directActionId = SafetyGuard.newActionId()
+                            val execRes = executor.execute(res.intent, params, confirmed = true, actionId = directActionId)
+                            val spoken = if (!execRes.success) execRes.message ?: "Failed"
+                            else if (res.intent == "WHATSAPP_VIDEO_CALL") "Video calling ${lookup.candidate.displayName} on WhatsApp"
+                            else "Calling ${lookup.candidate.displayName}"
+                            auditLogger.log(directActionId, res.intent, RiskLevel.CONFIRM_REQUIRED, if (execRes.success) "executed_direct_single_match" else "failed_direct_call", lookup.candidate.displayName, res.latencyMs)
+                            refreshAuditLog()
+                            setState(if (execRes.success) BubbleState.IDLE else BubbleState.ERROR, if (execRes.success) "Calling" else "Failed")
+                            statusText(spoken)
+                            speak(spoken, followUp = false, silent = false)
+                            return
+                        }
                     }
                     is ContactResolver.Result.Multiple -> {
                         showDisambiguation(res.intent, params, lookup.candidates)
@@ -540,6 +744,8 @@ class MainActivity : AppCompatActivity() {
         val name = params.optString("contact_name").ifBlank { "contact" }
         return when (intent) {
             "call_contact" -> "Calling $name?"
+            "WHATSAPP_AUDIO_CALL" -> "Calling $name on WhatsApp?"
+            "WHATSAPP_VIDEO_CALL" -> "Video calling $name on WhatsApp?"
             "whatsapp_send" -> "Send to $name?"
             "send_sms" -> "Text $name?"
             else -> fallback.ifBlank { "Confirm?" }
@@ -548,6 +754,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showDisambiguation(intent: String, params: JSONObject, candidates: List<ContactCandidate>) {
         pendingDisambiguation = PendingDisambiguation(intent, params.toString(), candidates)
+        ShortTermMemory.setDisambiguation(intent, params.toString(), candidates)
         sessionMemory.updateActiveTask(
             ActiveTaskContext(
                 lastIntent = intent,
@@ -569,10 +776,10 @@ class MainActivity : AppCompatActivity() {
             layoutDisambiguationChoices.addView(btn)
         }
         cardDisambiguation.visibility = View.VISIBLE
-        val prompt = "Found ${candidates.size} matches. Which number?"
+        val prompt = LocalFastPathRouter.formatDisambiguationPrompt(candidates)
         setState(BubbleState.AWAITING_CONFIRMATION, "Pick Contact")
         statusText(prompt)
-        // Never read out phone numbers aloud!
+        // Speaks ONLY contact names (capped at 5), never phone numbers!
         speak(prompt, followUp = true, silent = false)
     }
 
@@ -584,6 +791,21 @@ class MainActivity : AppCompatActivity() {
     private fun proceedWithChosenContact(intent: String, params: JSONObject, candidate: ContactCandidate, startedMs: Long) {
         params.put("contact_name", candidate.displayName)
         params.put("phone_number", candidate.e164Number)
+        params.put("phone", candidate.e164Number)
+        // Dismiss picker and IMMEDIATELY place call with NO second confirmation!
+        if (SafetyGuard.canBypassConfirmationForSingleCall(intent, 1)) {
+            val directActionId = SafetyGuard.newActionId()
+            val execRes = executor.execute(intent, params, confirmed = true, actionId = directActionId)
+            val spoken = if (!execRes.success) execRes.message ?: "Failed"
+            else if (intent == "WHATSAPP_VIDEO_CALL") "Video calling ${candidate.displayName} on WhatsApp"
+            else "Calling ${candidate.displayName}"
+            auditLogger.log(directActionId, intent, RiskLevel.CONFIRM_REQUIRED, if (execRes.success) "executed_direct_after_picker" else "failed_direct_call", candidate.displayName, System.currentTimeMillis() - startedMs)
+            refreshAuditLog()
+            setState(if (execRes.success) BubbleState.IDLE else BubbleState.ERROR, if (execRes.success) "Calling" else "Failed")
+            statusText(spoken)
+            speak(spoken, followUp = false, silent = false)
+            return
+        }
         val summary = actionFirstSummary(intent, params, "Confirm?")
         stageConfirmationAndPrompt(null, intent, params, summary, System.currentTimeMillis() - startedMs, "ordinal_selected")
     }
@@ -673,6 +895,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun triggerKillSwitch() {
+        AgentController.cancel()
         openFollowUpAfterUtteranceId = null
         voiceManager.cancel()
         if (ttsReady) runCatching { tts.stop() }

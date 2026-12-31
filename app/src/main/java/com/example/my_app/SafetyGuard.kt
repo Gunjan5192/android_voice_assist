@@ -13,6 +13,8 @@ object SafetyGuard {
     const val PENDING_TIMEOUT_MS = 20_000L
     const val SESSION_TTL_MS = 300_000L // 5-minute multi-turn session TTL
     const val ACCESSIBILITY_ARM_TIMEOUT_MS = 3_500L // Abort safely if Send not found quickly
+    const val YOUTUBE_AUTOPLAY_TIMEOUT_MS = 4_500L
+    const val WHATSAPP_CALL_TIMEOUT_MS = 4_000L
 
     /** Strictly allowlisted packages for AccessibilityService automation. */
     val ALLOWLISTED_ACCESSIBILITY_PACKAGES: Set<String> = setOf(
@@ -22,6 +24,8 @@ object SafetyGuard {
 
     private val CONFIRM_REQUIRED_INTENTS = setOf(
         "whatsapp_send",
+        "WHATSAPP_AUDIO_CALL",
+        "WHATSAPP_VIDEO_CALL",
         "send_sms",
         "call_contact",
         "create_calendar_event"
@@ -60,13 +64,18 @@ object SafetyGuard {
         RegexOption.IGNORE_CASE
     )
 
+    private val AGENT_FINANCIAL_DESTRUCTIVE_REGEX = Regex(
+        """\b(pay|place\s*order|book|confirm\s*ride|buy|delete|send|transfer|checkout|request\s*uber)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
     private val CANCEL_REGEX = Regex(
-        """^\s*(cancel|stop|never\s*mind|abort|forget\s*it|no\s+thanks|don'?t\s+send|don'?t|nah|no)\s*[.!?]*\s*$""",
+        """^\s*(cancel|stop|never\s*mind|abort|forget\s*it|no\s+thanks|don'?t\s+send|don'?t|nah|no|ruko|band\s+karo)\s*[.!?]*\s*$""",
         RegexOption.IGNORE_CASE
     )
 
     private val CONFIRM_REGEX = Regex(
-        """^\s*(yes|yep|yeah|yes\s*,?\s*send(\s+it)?|send|send\s+it|confirm|go\s+ahead|do\s+it|call|place\s+it|create\s+it|okay\s+send|ok\s+send|ok|okay|sure|proceed)\s*[.!?]*\s*$""",
+        """^\s*(yes|yep|yeah|yes\s*,?\s*confirm|yes\s*,?\s*send(\s+it)?|send|send\s+it|confirm|go\s+ahead|do\s+it|call|place\s+it|create\s+it|okay\s+send|ok\s+send|ok|okay|sure|proceed|haan\s*kar\s*do|ha\s*kar\s*do|haan|kar\s*do)\s*[.!?]*\s*$""",
         RegexOption.IGNORE_CASE
     )
 
@@ -82,6 +91,17 @@ object SafetyGuard {
 
     private val TIME_VALUE_REGEX = Regex("""^\d{1,2}(?::\d{2})?\s*(?:am|pm)?$""", RegexOption.IGNORE_CASE)
     private val TIME_IN_TEXT_REGEX = Regex("""\b(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\b""", RegexOption.IGNORE_CASE)
+
+    private val DIRECT_SINGLE_MATCH_CALL_INTENTS = setOf(
+        "call_contact",
+        "dial_contact",
+        "WHATSAPP_AUDIO_CALL",
+        "WHATSAPP_VIDEO_CALL"
+    )
+
+    /** True when a call intent has resolved to exactly 1 contact and can dial immediately without confirmation. */
+    fun canBypassConfirmationForSingleCall(intent: String, resolvedContactCount: Int): Boolean =
+        intent in DIRECT_SINGLE_MATCH_CALL_INTENTS && resolvedContactCount == 1
 
     fun enforceRiskFloor(intent: String, serverRisk: RiskLevel): RiskLevel {
         val localFloor = when {
@@ -131,6 +151,23 @@ object SafetyGuard {
     fun isDestructiveClickLabel(label: String?): Boolean {
         if (label.isNullOrBlank()) return false
         return DESTRUCTIVE_CLICK_REGEX.containsMatchIn(label.trim())
+    }
+
+    /**
+     * Hard safety gate for AgentLoopRunner: returns the offending target label if clicking
+     * this node touches financial or destructive actions (regardless of Gemini's status).
+     */
+    fun getAgentActionSafetyHit(action: AgentAction, screen: AgentScreenSnapshot): String? {
+        if (action.type != "CLICK_NODE" && action.type != "TAP_COORDS") return null
+        val node = action.targetNodeId?.let { id -> screen.nodes.firstOrNull { it.id == id } }
+        val combined = listOfNotNull(
+            action.text?.takeIf { it.isNotBlank() },
+            node?.text?.takeIf { it.isNotBlank() },
+            node?.desc?.takeIf { it.isNotBlank() }
+        ).joinToString(" ").trim()
+        return if (combined.isNotEmpty() && AGENT_FINANCIAL_DESTRUCTIVE_REGEX.containsMatchIn(combined)) {
+            combined.take(48)
+        } else null
     }
 
     fun newActionId(): String = UUID.randomUUID().toString()

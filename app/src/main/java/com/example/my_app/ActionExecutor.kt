@@ -1,6 +1,7 @@
 package com.example.my_app
 
 import android.app.KeyguardManager
+import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -11,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.AlarmClock
 import android.provider.CalendarContract
+import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.provider.Settings
 import android.view.KeyEvent
@@ -52,8 +54,30 @@ class ActionExecutor(private val context: Context) {
                     message = params.optString("message"),
                     actionId = actionId ?: SafetyGuard.newActionId()
                 )
+                "WHATSAPP_AUDIO_CALL" -> handleWhatsAppCall(
+                    contactName = params.optString("contact_name"),
+                    phoneNumber = params.optString("phone_number").ifBlank { params.optString("phone") },
+                    isVideo = false,
+                    actionId = actionId ?: SafetyGuard.newActionId()
+                )
+                "WHATSAPP_VIDEO_CALL" -> handleWhatsAppCall(
+                    contactName = params.optString("contact_name"),
+                    phoneNumber = params.optString("phone_number").ifBlank { params.optString("phone") },
+                    isVideo = true,
+                    actionId = actionId ?: SafetyGuard.newActionId()
+                )
+                "PLAY_MEDIA" -> handlePlayMedia(
+                    query = params.optString("query"),
+                    platform = params.optString("platform", "youtube"),
+                    videoId = params.optString("video_id").ifBlank { null }
+                )
+                "WHATSAPP_PLAY_VIDEO" -> AssistantAccessibilityService.playFirstWhatsAppVideo()
                 "youtube_search" -> handleYouTube(params.optString("query"), autoPlay = false)
-                "youtube_play" -> handleYouTube(params.optString("query"), autoPlay = true)
+                "youtube_play" -> handlePlayMedia(
+                    query = params.optString("query"),
+                    platform = params.optString("platform", "youtube"),
+                    videoId = params.optString("video_id").ifBlank { null }
+                )
                 "web_search" -> handleWebSearch(params.optString("query"))
                 "open_url" -> handleOpenUrl(params.optString("url"))
                 "dial_contact" -> handleDial(
@@ -203,7 +227,126 @@ class ActionExecutor(private val context: Context) {
         }
     }
 
-    // 2. YouTube Playback & Search
+    // 1b. WhatsApp Audio & Video Call (Primary: ContactsProvider MIME row -> Fallback: chat + Accessibility button tap)
+    private fun handleWhatsAppCall(
+        contactName: String,
+        phoneNumber: String,
+        isVideo: Boolean,
+        actionId: String
+    ): ExecutionResult {
+        val waPackage = findInstalledWhatsAppPackage(context)
+            ?: return ExecutionResult(false, "WhatsApp isn't installed.")
+
+        val rawNumber = phoneNumber.ifBlank { lookupSinglePhoneNumber(contactName) }
+            ?: return ExecutionResult(false, "Contact not found.")
+
+        val normalized = PhoneNumberNormalizer.normalize(rawNumber)
+            ?: return ExecutionResult(false, "Phone number incomplete.")
+
+        val mimeType = if (isVideo) ContactResolver.MIME_WHATSAPP_VIDEO_CALL else ContactResolver.MIME_WHATSAPP_AUDIO_CALL
+        val label = contactName.ifBlank { "contact" }
+
+        // Primary: direct ContactsProvider MIME row (fast, no UI scraping needed)
+        val dataId = ContactResolver.lookupWhatsAppCallDataId(context, normalized.e164, contactName, isVideo)
+        if (dataId != null) {
+            val directIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(ContentUris.withAppendedId(ContactsContract.Data.CONTENT_URI, dataId), mimeType)
+                setPackage(waPackage)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+            if (tryStart(directIntent)) {
+                return ExecutionResult(true, if (isVideo) "Video calling $label" else "Calling $label")
+            }
+        }
+
+        // Fallback: open WhatsApp chat and use AccessibilityService to tap Voice call / Video call in top bar
+        val chatUri = Uri.parse("https://api.whatsapp.com/send?phone=${normalized.whatsappDigits}")
+        val chatIntent = Intent(Intent.ACTION_VIEW, chatUri).apply {
+            setPackage(waPackage)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        val accessibilityReady = AssistantAccessibilityService.isEnabled(context)
+        if (accessibilityReady) {
+            AssistantAccessibilityService.armWhatsAppCall(actionId, waPackage, isVideo)
+        }
+        return if (tryStart(chatIntent)) {
+            ExecutionResult(
+                success = true,
+                message = if (accessibilityReady) {
+                    if (isVideo) "Video calling $label" else "Calling $label"
+                } else {
+                    "Opened chat. Tap call button."
+                },
+                awaitingAccessibility = accessibilityReady
+            )
+        } else {
+            AssistantAccessibilityService.disarmAll()
+            ExecutionResult(false, "Couldn't open WhatsApp.")
+        }
+    }
+
+    // 2. Guaranteed YouTube Auto-Play (Primary: direct vnd.youtube:<videoId>; Fallback: search + dispatchGesture tap)
+    private fun handlePlayMedia(query: String, platform: String, videoId: String? = null): ExecutionResult {
+        val cleanId = videoId?.trim()?.takeIf { it.matches(Regex("^[a-zA-Z0-9_-]{11}$")) }
+
+        // Primary Path: direct video_id interrupts any currently playing YouTube video with zero UI clicking!
+        if (cleanId != null) {
+            AssistantAccessibilityService.disarmAll()
+            val directApp = Intent(Intent.ACTION_VIEW, Uri.parse("vnd.youtube:$cleanId")).apply {
+                setPackage("com.google.android.youtube")
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP
+                )
+            }
+            if (tryStart(directApp)) {
+                return ExecutionResult(true, if (query.isNotBlank()) "Playing $query" else "Playing video")
+            }
+            val directWeb = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/watch?v=$cleanId")).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+            if (tryStart(directWeb)) {
+                return ExecutionResult(true, if (query.isNotBlank()) "Playing $query" else "Playing video")
+            }
+        }
+
+        if (query.isBlank()) return ExecutionResult(false, "What should I play?")
+        val encoded = URLEncoder.encode(query, "UTF-8")
+
+        val searchIntent = Intent(Intent.ACTION_SEARCH).apply {
+            setPackage("com.google.android.youtube")
+            putExtra(android.app.SearchManager.QUERY, query)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+
+        val accessibilityReady = AssistantAccessibilityService.isEnabled(context)
+        if (accessibilityReady) {
+            AssistantAccessibilityService.armYouTubeAutoPlay(query)
+        }
+
+        if (tryStart(searchIntent)) {
+            return ExecutionResult(true, "Playing $query", awaitingAccessibility = accessibilityReady)
+        }
+
+        val appIntent = Intent(Intent.ACTION_VIEW, Uri.parse("vnd.youtube://results?search_query=$encoded")).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        if (tryStart(appIntent)) {
+            return ExecutionResult(true, "Playing $query", awaitingAccessibility = accessibilityReady)
+        }
+
+        val webIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=$encoded")).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        return if (tryStart(webIntent)) ExecutionResult(true, "Playing $query", awaitingAccessibility = accessibilityReady)
+        else {
+            AssistantAccessibilityService.disarmAll()
+            ExecutionResult(false, "Couldn't open YouTube.")
+        }
+    }
+
+    // 2b. YouTube Search
     private fun handleYouTube(query: String, autoPlay: Boolean): ExecutionResult {
         if (query.isBlank()) return ExecutionResult(false, "What should I search on YouTube?")
         val encoded = URLEncoder.encode(query, "UTF-8")
@@ -338,7 +481,11 @@ class ActionExecutor(private val context: Context) {
 
         val intent = context.packageManager.getLaunchIntentForPackage(entry.packageName)
             ?: return ExecutionResult(false, "Can't open ${entry.label}")
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        intent.addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+        )
         return if (tryStart(intent)) ExecutionResult(true, "Opening ${entry.label}")
         else ExecutionResult(false, "Couldn't open ${entry.label}")
     }

@@ -26,6 +26,7 @@ class BubbleIndicatorView(context: Context) : View(context) {
 
     private var state: BubbleState = BubbleState.IDLE
     private var phase: Float = 0f
+    private var rmsBoost: Float = 0f
     private var animator: ValueAnimator? = null
 
     private val micDrawable: Drawable? = ContextCompat.getDrawable(context, R.drawable.ic_bubble_mic)
@@ -38,9 +39,15 @@ class BubbleIndicatorView(context: Context) : View(context) {
     }
     private val barRect = RectF()
 
+    fun setRmsLevel(rmsdB: Float) {
+        // Normalize typical SpeechRecognizer rmsdB (-2..10) into [0.0, 1.0]
+        rmsBoost = ((rmsdB + 2f) / 10f).coerceIn(0f, 1f)
+    }
+
     fun setBubbleState(newState: BubbleState) {
         if (state == newState) return
         state = newState
+        if (newState != BubbleState.LISTENING) rmsBoost = 0f
         updateAnimation()
         invalidate()
     }
@@ -102,7 +109,7 @@ class BubbleIndicatorView(context: Context) : View(context) {
         val spacing = minDim * 0.16f
         val corner = barWidth / 2f
         val baseH = minDim * 0.18f
-        val maxExtraH = minDim * 0.30f
+        val maxExtraH = minDim * (0.22f + 0.18f * rmsBoost)
 
         whitePaint.alpha = 255
         for (i in -1..1) {

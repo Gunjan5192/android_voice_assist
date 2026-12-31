@@ -14,6 +14,11 @@ object LocalFastPathRouter {
         data object Cancel : RouteResult()
         data object Confirm : RouteResult()
         data class EditDraft(val newMessageValue: String) : RouteResult()
+        data class AgentGoal(
+            val targetApp: String,
+            val query: String,
+            val originalGoal: String
+        ) : RouteResult()
         data class LocalIntent(
             val intent: String,
             val params: JSONObject,
@@ -64,8 +69,26 @@ object LocalFastPathRouter {
         RegexOption.IGNORE_CASE
     )
 
-    private val RE_CALL = Regex("""^\s*(?:please\s+)?(?:call|ring|phone)\s+(.+?)\s*[.!?]*\s*$""", RegexOption.IGNORE_CASE)
+    private val RE_WA_VIDEO_CALL = Regex(
+        """^\s*(?:please\s+)?(?:make\s+a\s+)?(?:(?:video\s+call|whatsapp\s+video\s+call|vc)\s+(?:to\s+)?(.+?)(?:\s+(?:on|in|via|from)\s+whatsapp)?|call\s+(?:to\s+)?(.+?)\s+(?:on|in|via|from)\s+whatsapp\s+video)\s*[.!?]*\s*$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val RE_WA_AUDIO_CALL = Regex(
+        """^\s*(?:please\s+)?(?:make\s+a\s+)?(?:(?:audio\s+call|voice\s+call|call)\s+(?:to\s+)?(.+?)\s+(?:on|in|via|from)\s+whatsapp(?:\s+audio|\s+voice)?|whatsapp\s+(?:audio\s+|voice\s+)?call\s+(?:to\s+)?(.+?))\s*[.!?]*\s*$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val RE_IN_APP_ACTION = Regex(
+        """^\s*(?:please\s+)?(?:search(?:\s+for)?|ask(?:\s+about)?|find|look\s+up|check|browse)\s+(.+?)\s+(?:on|in|inside)\s+([a-zA-Z0-9][a-zA-Z0-9\s.'-]{1,28})\s*[.!?]*\s*$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val WEB_PLATFORM_NAMES = setOf("google", "chrome", "browser", "web", "internet", "online")
+    private val RE_CALL = Regex("""^\s*(?:please\s+)?(?:call|ring|phone)\s+(?:to\s+)?(.+?)\s*[.!?]*\s*$""", RegexOption.IGNORE_CASE)
     private val RE_DIAL = Regex("""^\s*(?:please\s+)?dial\s+(.+?)\s*[.!?]*\s*$""", RegexOption.IGNORE_CASE)
+    private val RE_PLAY_THIS_VIDEO = Regex(
+        """^\s*(?:please\s+)?(?:play|start|open|watch)\s+(?:this|the|that|first|1st|latest|last)?\s*video(?:\s+(?:on|in)\s+whatsapp)?\s*[.!?]*\s*$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val RE_PLAY_MEDIA = Regex("""^\s*(?:please\s+)?play\s+(.+?)(?:\s+on\s+youtube)?\s*[.!?]*\s*$""", RegexOption.IGNORE_CASE)
 
     // Natural-language flashlight/torch (MUST run BEFORE RE_OPEN_APP so "open torch" turns on flashlight!)
     private val RE_FLASHLIGHT_ON = Regex(
@@ -125,54 +148,15 @@ object LocalFastPathRouter {
 
     fun isMetaFeedback(text: String): Boolean = RE_NON_MESSAGE_FEEDBACK.containsMatchIn(text)
 
-    /**
-     * Parses ordinal choices from conversational utterances like:
-     * "first one", "the 1st one", "fast one", "number 2", "call 4th", "pehla", "last".
-     */
-    fun parseOrdinalIndex(utterance: String, total: Int): Int? {
-        if (total <= 0) return null
-        val cleaned = utterance
-            .lowercase()
-            .replace("#", " ")
-            .replace(Regex("[^a-z0-9\\s]"), " ")
-            .split(Regex("\\s+"))
-            .filter { it.isNotEmpty() }
-        if (cleaned.isEmpty()) return null
+    /** Builds a concise spoken prompt with zero phone numbers. */
+    fun formatDisambiguationPrompt(candidates: List<ContactCandidate>): String =
+        ContactDisambiguator.formatPrompt(candidates)
 
-        // Direct token scan ignoring filler words ("first one" -> ["first"] -> index 0!)
-        val core = cleaned.filter { it !in ORDINAL_FILLER_TOKENS }
-        if (core.size == 1) {
-            val tok = core[0]
-            if (tok == "last" || tok == "aakhri" || tok == "akhri") return total - 1
-            val idx = ORDINAL_WORDS[tok]
-            if (idx != null && idx in 0 until total) return idx
-        }
+    fun parseOrdinalIndex(utterance: String, total: Int): Int? =
+        ContactDisambiguator.parseOrdinalIndex(utterance, total)
 
-        // Edge case: user said literally just "one" (which is in ORDINAL_FILLER_TOKENS)
-        if (core.isEmpty() && cleaned.any { it == "one" }) {
-            return 0
-        }
-
-        // Fallback: if phrase starts with or has a clear ordinal keyword alongside short length (<=4 words)
-        if (cleaned.size <= 4) {
-            for (tok in cleaned) {
-                if (tok == "last" || tok == "aakhri") return total - 1
-                if (tok != "one" && tok != "to" && tok != "for") {
-                    val idx = ORDINAL_WORDS[tok]
-                    if (idx != null && idx in 0 until total) return idx
-                }
-            }
-        }
-        return null
-    }
-
-    fun matchDisambiguationChoice(utterance: String, candidates: List<ContactCandidate>): ContactCandidate? {
-        if (candidates.isEmpty()) return null
-        parseOrdinalIndex(utterance, candidates.size)?.let { return candidates[it] }
-        val cleanedName = stripActionPrefix(utterance)
-        val ranked = ContactResolver.rankCandidates(candidates, listOf(cleanedName, utterance))
-        return ranked.firstOrNull()
-    }
+    fun matchDisambiguationChoice(utterance: String, candidates: List<ContactCandidate>): ContactCandidate? =
+        ContactDisambiguator.matchChoice(utterance, candidates)
 
     fun levenshteinDistance(a: String, b: String): Int = PhoneticMatcher.levenshtein(a, b)
 
@@ -218,10 +202,40 @@ object LocalFastPathRouter {
         // Never hijack compound multi-step goals ("Open Uber and search airport") into a single open_app/call
         val isCompoundTask = Regex("""\b(?:and|then)\b|,""", RegexOption.IGNORE_CASE).containsMatchIn(text)
 
-        // 2. Call / Dial
+        // 2. WhatsApp Audio/Video Call & Regular Call / Dial
+        if (!isCompoundTask) RE_WA_VIDEO_CALL.matchEntire(text)?.let { match ->
+            val target = (match.groupValues[1].ifBlank { match.groupValues[2] })
+                .replace(Regex("""\s+(?:on|in|via|from)\s+whatsapp$""", RegexOption.IGNORE_CASE), "")
+                .trim()
+            if (target.isNotEmpty() && target.length <= 45) {
+                val digits = target.replace(Regex("[^0-9+]"), "")
+                val params = JSONObject()
+                if (digits.length >= 7 && !target.any { it.isLetter() }) params.put("phone", digits)
+                else params.put("contact_name", PhoneticMatcher.normalizeBatchCodes(target))
+                return RouteResult.LocalIntent("WHATSAPP_VIDEO_CALL", params, RiskLevel.CONFIRM_REQUIRED, "Video calling $target on WhatsApp?", silentHandoff = false)
+            }
+        }
+
+        if (!isCompoundTask) RE_WA_AUDIO_CALL.matchEntire(text)?.let { match ->
+            val target = (match.groupValues[1].ifBlank { match.groupValues[2] })
+                .replace(Regex("""\s+(?:on|in|via|from)\s+whatsapp(?:\s+audio|\s+voice)?$""", RegexOption.IGNORE_CASE), "")
+                .trim()
+            if (target.isNotEmpty() && target.length <= 45) {
+                val digits = target.replace(Regex("[^0-9+]"), "")
+                val params = JSONObject()
+                if (digits.length >= 7 && !target.any { it.isLetter() }) params.put("phone", digits)
+                else params.put("contact_name", PhoneticMatcher.normalizeBatchCodes(target))
+                return RouteResult.LocalIntent("WHATSAPP_AUDIO_CALL", params, RiskLevel.CONFIRM_REQUIRED, "Calling $target on WhatsApp?", silentHandoff = false)
+            }
+        }
+
+        // Never let a WhatsApp/video call command fall into the normal phone dialer fast-path!
         if (!isCompoundTask) RE_CALL.matchEntire(text)?.let { match ->
             val target = match.groupValues[1].trim()
-            if (target.isNotEmpty() && target.length <= 45) {
+            val lowerTarget = target.lowercase()
+            val mentionsOtherPlatform = lowerTarget.contains("whatsapp") || lowerTarget.contains("video call") ||
+                lowerTarget.contains(" on ") || lowerTarget.contains(" via ")
+            if (!mentionsOtherPlatform && target.isNotEmpty() && target.length <= 45) {
                 val digits = target.replace(Regex("[^0-9+]"), "")
                 val params = JSONObject()
                 if (digits.length >= 7 && !target.any { it.isLetter() }) {
@@ -236,6 +250,46 @@ object LocalFastPathRouter {
                     ttsReply = "Calling $target?",
                     silentHandoff = false
                 )
+            }
+        }
+
+        // 2b. Generalized in-app search/action: "<action> <query> on/in <AppName>"
+        //     Routes to OPEN_APP(AppName) + AgentLoopRunner instead of generic Google Search!
+        if (!isCompoundTask) RE_IN_APP_ACTION.matchEntire(text)?.let { match ->
+            val query = match.groupValues[1].trim()
+            val rawApp = match.groupValues[2].trim()
+            val appLower = rawApp.lowercase()
+            if (query.isNotEmpty() && rawApp.isNotEmpty()) {
+                when {
+                    appLower in WEB_PLATFORM_NAMES -> {
+                        return RouteResult.LocalIntent(
+                            "web_search",
+                            JSONObject().put("query", query),
+                            RiskLevel.SAFE,
+                            "Searching $query",
+                            silentHandoff = true
+                        )
+                    }
+                    appLower == "youtube" || appLower == "yt" || appLower == "utube" -> {
+                        return null // Let online backend resolve YouTube or LLM handle search
+                    }
+                    appLower == "maps" || appLower == "google maps" -> {
+                        return RouteResult.LocalIntent(
+                            "maps_search",
+                            JSONObject().put("query", query),
+                            RiskLevel.SAFE,
+                            "Searching $query",
+                            silentHandoff = true
+                        )
+                    }
+                    else -> {
+                        return RouteResult.AgentGoal(
+                            targetApp = rawApp,
+                            query = query,
+                            originalGoal = text
+                        )
+                    }
+                }
             }
         }
 
@@ -296,11 +350,39 @@ object LocalFastPathRouter {
             )
         }
 
+        // 4a. "play this video" / "play first video" / "play video" MUST run before generic RE_MEDIA!
+        if (!isCompoundTask && RE_PLAY_THIS_VIDEO.matches(text)) {
+            return RouteResult.LocalIntent(
+                intent = "WHATSAPP_PLAY_VIDEO",
+                params = JSONObject(),
+                riskLevel = RiskLevel.SAFE,
+                ttsReply = "Playing video",
+                silentHandoff = true
+            )
+        }
+
         RE_MEDIA.matchEntire(text)?.let { match ->
             var cmd = match.groupValues[1].lowercase()
             if (cmd == "resume") cmd = "play"
             if (cmd == "skip") cmd = "next"
             return RouteResult.LocalIntent("media_control", JSONObject().put("command", cmd), RiskLevel.SAFE, "", silentHandoff = true)
+        }
+
+        // 4b. Auto-play YouTube song/video: only handle locally during OFFLINE fallback so online
+        //     requests hit the backend to resolve a direct `video_id` (interrupts active YouTube playback!).
+        if (offlineFallback && !isCompoundTask) RE_PLAY_MEDIA.matchEntire(text)?.let { match ->
+            val song = match.groupValues[1].trim()
+            val lowerSong = song.lowercase()
+            val isGenericMedia = lowerSong in setOf("music", "song", "track", "audio", "video", "this video", "the video", "first video", "that video")
+            if (song.isNotEmpty() && !isGenericMedia) {
+                return RouteResult.LocalIntent(
+                    intent = "PLAY_MEDIA",
+                    params = JSONObject().put("query", song).put("platform", "youtube"),
+                    riskLevel = RiskLevel.SAFE,
+                    ttsReply = "Playing $song",
+                    silentHandoff = true
+                )
+            }
         }
 
         // 5. Settings aliases ("open wifi", "open bluetooth", "turn on wifi", "open security settings")

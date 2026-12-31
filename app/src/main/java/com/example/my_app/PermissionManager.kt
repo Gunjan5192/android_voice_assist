@@ -19,6 +19,7 @@ object PermissionManager {
 
     enum class PermissionId {
         RECORD_AUDIO,
+        CALL_PHONE,
         OVERLAY,
         READ_CONTACTS,
         POST_NOTIFICATIONS,
@@ -108,6 +109,13 @@ object PermissionManager {
                 reason = "Needed to capture your spoken commands and voice confirmations.",
                 status = if (hasRecordAudio(context)) PermissionStatus.GRANTED else PermissionStatus.MISSING,
                 actionLabel = if (hasRecordAudio(context)) "Granted" else "Grant"
+            ),
+            PermissionItem(
+                id = PermissionId.CALL_PHONE,
+                title = "Direct Calling (CALL_PHONE)",
+                reason = "Allows calling a single matched contact immediately without opening the dialer.",
+                status = if (hasCallPhone(context)) PermissionStatus.GRANTED else PermissionStatus.MISSING,
+                actionLabel = if (hasCallPhone(context)) "Granted" else "Grant"
             ),
             PermissionItem(
                 id = PermissionId.OVERLAY,

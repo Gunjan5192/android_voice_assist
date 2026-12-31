@@ -60,6 +60,9 @@ class FloatingBubbleService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val pendingStore = PendingActionStore()
     private val sessionMemory = SessionMemoryTracker()
+    private val taskQueue = TaskQueueRunner()
+    private var agentWaitingConfirm = false
+    private var agentWaitingUserInput = false
 
     private var activeJob: Job? = null
     private var errorResetRunnable: Runnable? = null
@@ -127,6 +130,12 @@ class FloatingBubbleService : Service() {
             serviceScope.launch(Dispatchers.IO) {
                 runCatching { AppLauncherResolver.getLaunchableApps(applicationContext) }
             }
+            // Receive utterances captured via transparent VoiceTriggerActivity fallback
+            serviceScope.launch {
+                AssistantRuntimeBus.voiceTriggerResults.collect { event ->
+                    handleUtterance(event.text, event.hypotheses)
+                }
+            }
         } else {
             stopSelf()
         }
@@ -163,6 +172,10 @@ class FloatingBubbleService : Service() {
 
     override fun onDestroy() {
         autonomousCancelled = true
+        taskQueue.clear()
+        AgentController.cancel()
+        agentWaitingConfirm = false
+        agentWaitingUserInput = false
         activeJob?.cancel()
         errorResetRunnable?.let { mainHandler.removeCallbacks(it) }
         AssistantRuntimeBus.setBubbleRunning(false)
@@ -246,8 +259,6 @@ class FloatingBubbleService : Service() {
     private fun setupVoiceManager() {
         voiceManager = VoiceCaptureManager(
             context = this,
-            completeSilenceMs = 1200L,
-            possiblyCompleteSilenceMs = 900L,
             callback = object : VoiceCaptureManager.Callback {
                 override fun onReadyForSpeech() {
                     val waiting = pendingStore.peekActive() != null || pendingDisambiguation != null
@@ -267,6 +278,15 @@ class FloatingBubbleService : Service() {
                 override fun onFinalResult(text: String, hypotheses: List<String>) {
                     AssistantRuntimeBus.setTranscript(text)
                     handleUtterance(text, hypotheses)
+                }
+
+                override fun onRmsChanged(rmsdB: Float) {
+                    indicatorView?.setRmsLevel(rmsdB)
+                }
+
+                override fun onBackgroundMicBlocked(errorCode: Int) {
+                    // Android 14/15 OEM fallback: launch transparent foreground VoiceTriggerActivity
+                    VoiceTriggerActivity.launch(this@FloatingBubbleService)
                 }
 
                 override fun onError(errorCode: Int, message: String, recovering: Boolean) {
@@ -290,14 +310,22 @@ class FloatingBubbleService : Service() {
         }
         // Cancel any previous in-flight task so requests never pile up or lag
         autonomousCancelled = true
+        taskQueue.clear()
+        AgentController.cancel()
+        agentWaitingConfirm = false
+        agentWaitingUserInput = false
         activeJob?.cancel()
         activeJob = null
         openFollowUpUtteranceId = null
+        val wasSpeaking = ttsReady && runCatching { tts.isSpeaking }.getOrDefault(false)
         if (ttsReady) runCatching { tts.stop() }
         if (pendingDisambiguation == null && pendingStore.peekActive() == null) {
             hideChoiceSheet()
         }
-        voiceManager.startListening(autoRetryNoMatchCount = 1)
+        voiceManager.startListening(
+            autoRetryNoMatchCount = 1,
+            delayMs = if (wasSpeaking) VoiceCaptureManager.TTS_MIC_GAP_MS else 0L
+        )
     }
 
     private fun isLauncherPackage(pkg: String?): Boolean {
@@ -306,36 +334,107 @@ class FloatingBubbleService : Service() {
         return lower.contains("launcher") || lower.contains("trebuchet") || lower.contains("quickstep")
     }
 
+    private fun executeDirectCallNow(
+        intent: String,
+        params: JSONObject,
+        contactName: String,
+        latencyMs: Long = 0L,
+        statusTag: String = "executed_direct_single_match"
+    ) {
+        val directActionId = SafetyGuard.newActionId()
+        activeJob = serviceScope.launch {
+            val execRes = withContext(Dispatchers.IO) {
+                executor.execute(intent, params, confirmed = true, actionId = directActionId)
+            }
+            val spoken = when {
+                !execRes.success -> execRes.message ?: "Failed"
+                intent == "WHATSAPP_VIDEO_CALL" -> "Video calling $contactName on WhatsApp"
+                else -> "Calling $contactName"
+            }
+            auditLogger.log(directActionId, intent, RiskLevel.CONFIRM_REQUIRED, if (execRes.success) statusTag else "failed_direct_call", contactName, latencyMs)
+            if (execRes.success && taskQueue.hasPending()) {
+                val callAndMsgIntents = setOf("whatsapp_send", "WHATSAPP_AUDIO_CALL", "WHATSAPP_VIDEO_CALL", "call_contact", "send_sms")
+                val qRes = taskQueue.resume { step -> executeQueuedStep(step, emptyList(), callAndMsgIntents, 0L) }
+                if (qRes is TaskQueueRunner.RunResult.Finished) setBubbleState(BubbleState.IDLE)
+            } else {
+                if (execRes.success) setBubbleState(BubbleState.IDLE) else flashErrorThenIdle()
+                speak(spoken, followUp = false, silent = false)
+            }
+        }
+    }
+
     private fun handleUtterance(text: String, hypotheses: List<String>) {
         val startedMs = System.currentTimeMillis()
         autonomousCancelled = false
         activeJob?.cancel()
 
-        // 0. Disambiguation reply ("first one", "1st", "call 4th", "pehla", "last", or contact name)
-        val disambig = pendingDisambiguation
-        if (disambig != null) {
+        // 0a. Resume or cancel a paused AgentLoopRunner safety confirmation ("yes, confirm" / "haan kar do")
+        if (agentWaitingConfirm && AgentController.hasPausedAction()) {
             if (SafetyGuard.isCancelPhrase(text)) {
-                pendingDisambiguation = null
                 cancelAll()
                 return
             }
-            val chosen = hypotheses.firstNotNullOfOrNull {
-                LocalFastPathRouter.matchDisambiguationChoice(it, disambig.candidates)
+            if (SafetyGuard.isConfirmPhrase(text)) {
+                resumeAgentAfterConfirm()
+                return
             }
+            speak("Say yes confirm or cancel.", followUp = true, silent = false)
+            return
+        }
+
+        // 0a-2. Resume waiting agent loop when user answers ASK_USER (e.g., "cab", "auto", "bike")
+        if (agentWaitingUserInput && AgentController.hasPendingQuestion()) {
+            if (SafetyGuard.isCancelPhrase(text)) {
+                cancelAll()
+                return
+            }
+            resumeAgentWithUserAnswer(text)
+            return
+        }
+
+        // 0. Always cancel any previous in-flight task when a new command arrives
+        agentWaitingUserInput = false
+        taskQueue.clear()
+        AgentController.cancel()
+
+        // 0b. Disambiguation reply ("first one", "1st", "first ine", "call 4th", "pehla", "last", or contact name)
+        //     Reads from shared ShortTermMemory so memory persists across Bubble, MainActivity, VoiceTriggerActivity & Agent!
+        val sharedDisambig = ShortTermMemory.peekDisambiguation()
+        val disambig = pendingDisambiguation ?: sharedDisambig?.let {
+            PendingDisambiguation(it.intent, it.baseParamsJson, it.candidates)
+        }
+        if (disambig != null) {
+            if (SafetyGuard.isCancelPhrase(text)) {
+                pendingDisambiguation = null
+                ShortTermMemory.clearDisambiguation()
+                cancelAll()
+                return
+            }
+            val chosen = ContactDisambiguator.matchAcrossHypotheses(hypotheses, disambig.candidates)
             if (chosen != null) {
                 pendingDisambiguation = null
+                ShortTermMemory.clearDisambiguation()
                 hideChoiceSheet()
+                ShortTermMemory.recordTurn(text, "Picked ${chosen.displayName}", disambig.intent, recipient = chosen.displayName)
                 val merged = JSONObject(disambig.baseParamsJson)
                     .put("contact_name", chosen.displayName)
                     .put("phone_number", chosen.e164Number)
-                val summary = if (disambig.intent == "whatsapp_send") "Send to ${chosen.displayName}?" else "Calling ${chosen.displayName}?"
-                stageConfirmation(null, disambig.intent, merged, summary)
+                    .put("phone", chosen.e164Number)
+                // For calling intents, dismiss picker and place the call IMMEDIATELY (zero second confirmation!)
+                if (SafetyGuard.canBypassConfirmationForSingleCall(disambig.intent, 1)) {
+                    executeDirectCallNow(disambig.intent, merged, chosen.displayName, statusTag = "executed_direct_after_picker")
+                    return
+                }
+                stageConfirmation(null, disambig.intent, merged, "Send to ${chosen.displayName}?")
                 return
             }
+            val prompt = ContactDisambiguator.formatPrompt(disambig.candidates)
             showDisambiguationSheet(disambig.intent, disambig.baseParamsJson, disambig.candidates)
-            speak("Which number?", followUp = true, silent = false)
+            speak(prompt, followUp = true, silent = false)
             return
         }
+
+        ShortTermMemory.recordTurn(text)
 
         // 1. Safety guardrail
         if (SafetyGuard.isBlockedText(text)) {
@@ -355,7 +454,27 @@ class FloatingBubbleService : Service() {
             return
         }
 
-        // 3. Do screen capture + routing + execution entirely OFF the main thread so the bubble stays 60fps
+        // 3. Fast-path check BEFORE touching Accessibility IPC (eliminates wasted latency on simple commands!)
+        val pending = pendingStore.peekActive()
+        val earlyRoute = LocalFastPathRouter.route(
+            rawText = text,
+            hasPendingConfirmation = pending != null,
+            hasActiveDraft = slotDraft != null,
+            offlineFallback = false,
+            hasScreenContext = false,
+            isOnLauncherHome = true
+        )
+        // Skip early open_app only if it's a pure local tool (not dependent on current app screen)
+        if (earlyRoute != null &&
+            !(earlyRoute is LocalFastPathRouter.RouteResult.LocalIntent && earlyRoute.intent == "open_app" && shouldUseClosedLoopAgent(text, false))
+        ) {
+            activeJob = serviceScope.launch {
+                handleLocalRoute(earlyRoute, pending, hypotheses, startedMs, text, screenSnapshot = null)
+            }
+            return
+        }
+
+        // 4. Do screen capture + routing + execution entirely OFF the main thread so the bubble stays 60fps
         setBubbleState(BubbleState.THINKING) // 3 animated dots
         activeJob = serviceScope.launch {
             val screenSnapshot = withContext(Dispatchers.Default) {
@@ -365,7 +484,6 @@ class FloatingBubbleService : Service() {
 
             val hasRealAppScreen = screenSnapshot != null && screenSnapshot.nodes.isNotEmpty() &&
                 !isLauncherPackage(screenSnapshot.packageName)
-            val pending = pendingStore.peekActive()
             val route = LocalFastPathRouter.route(
                 rawText = text,
                 hasPendingConfirmation = pending != null,
@@ -379,8 +497,275 @@ class FloatingBubbleService : Service() {
                 return@launch
             }
 
+            // Route complex / multi-step app goals (Uber, Zepto, Swiggy, Zomato, Amazon, Flipkart, in-app tasks)
+            // directly to the unified tool-using AgentLoopRunner!
+            if (shouldUseClosedLoopAgent(text, hasRealAppScreen)) {
+                startClosedLoopAgent(text, hypotheses = hypotheses)
+                return@launch
+            }
+
             activeAutonomousCommand = text
             runBackendStep(text, hypotheses, pending?.actionId, slotDraft, screenSnapshot, stepCount = 0, blankRetries = 0)
+        }
+    }
+
+    private val COMPLEX_AGENT_REGEX = Regex(
+        """\b(book|order|buy|uber|ola|rapido|zepto|jepto|zapto|blinkit|blink\s*it|blanket|grofers|bigbasket|instamart|swiggy|zomato|amazon|flipkart|cart|checkout|add\s+.+\s+to\s+(?:cart|card)|search\s+.+\s+in|and\s+then|then\s+|open\s+.+\s+and)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private fun shouldUseClosedLoopAgent(text: String, hasRealAppScreen: Boolean): Boolean {
+        if (COMPLEX_AGENT_REGEX.containsMatchIn(text)) return true
+        // When user is already inside a third-party app and utterance didn't hit a fast-path command
+        if (hasRealAppScreen && text.split(Regex("\\s+")).size >= 3) return true
+        return false
+    }
+
+    private fun startClosedLoopAgent(goal: String, initialAction: AgentAction? = null, hypotheses: List<String> = emptyList()) {
+        if (!AssistantAccessibilityService.isEnabled(this) || !AssistantAccessibilityService.isConnected()) {
+            agentWaitingConfirm = false
+            auditLogger.log(null, "AGENT_ABORT", RiskLevel.SAFE, "accessibility_off", goal)
+            setBubbleState(BubbleState.ERROR)
+            showChoiceSheet("Enable Accessibility Service for app automation") { container ->
+                val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                row.addView(Button(this).apply {
+                    text = "Dismiss"
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    setOnClickListener {
+                        hideChoiceSheet()
+                        setBubbleState(BubbleState.IDLE)
+                    }
+                })
+                row.addView(Button(this).apply {
+                    text = "Open Settings"
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    setOnClickListener {
+                        hideChoiceSheet()
+                        setBubbleState(BubbleState.IDLE)
+                        runCatching {
+                            startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                            })
+                        }
+                    }
+                })
+                container.addView(row)
+            }
+            speak("Enable Accessibility Service", followUp = false, silent = false)
+            return
+        }
+
+        agentWaitingConfirm = false
+        val baseUrl = AssistantConfig.getBackendBaseUrl(this)
+        val sessionId = AssistantConfig.getSessionId(this)
+
+        val runner = AgentLoopRunner(
+            observer = {
+                withContext(Dispatchers.Default) {
+                    AssistantAccessibilityService.captureAgentScreen(ScreenSnapshotExtractor.MAX_NODES, goal)
+                }
+            },
+            planner = { req ->
+                withContext(Dispatchers.IO) {
+                    BackendClient.agentStep(baseUrl, req)
+                }
+            },
+            performer = { action -> executeUnifiedAgentTool(action, hypotheses) },
+            onStatusUpdate = { statusLine ->
+                AssistantRuntimeBus.setStatus(statusLine)
+                showChoiceSheet(statusLine) { }
+            },
+            onStepLogged = { step, action, result, verified, note, status ->
+                auditLogger.log(
+                    actionId = null,
+                    intent = "AGENT_STEP_$step",
+                    riskLevel = if (status == "CONFIRM_REQUIRED") RiskLevel.CONFIRM_REQUIRED else RiskLevel.SAFE,
+                    status = "${action?.type ?: "NONE"}:${result ?: "INIT"}:$status",
+                    detail = "verified=$verified | $note"
+                )
+            },
+            ownPackageName = packageName,
+            accessibilityReadyCheck = { AssistantAccessibilityService.isConnected() },
+            installedAppsProvider = {
+                runCatching { AppLauncherResolver.getLaunchableApps(applicationContext).map { it.label }.take(60) }.getOrDefault(emptyList())
+            }
+        )
+        setBubbleState(BubbleState.THINKING)
+        // Executed on persistent process-level AgentController (SupervisorJob + Dispatchers.IO)
+        // so OPEN_APP backgrounding any Activity never cancels the loop!
+        AgentController.start(runner, sessionId, goal, initialAction, hypotheses) { loopResult ->
+            mainHandler.post { handleAgentLoopResult(loopResult) }
+        }
+    }
+
+    private suspend fun executeUnifiedAgentTool(action: AgentAction, hypotheses: List<String>): String {
+        val t = action.type.uppercase()
+        val arg = action.text.orEmpty().trim()
+        return when (t) {
+            "OPEN_APP" -> {
+                val res = withContext(Dispatchers.IO) {
+                    executor.execute("open_app", JSONObject().put("app_name", arg), confirmed = false, hypotheses = hypotheses)
+                }
+                if (res.success) "SUCCESS" else "NODE_NOT_FOUND"
+            }
+            "TOGGLE_FLASHLIGHT" -> {
+                val on = arg.lowercase() !in setOf("off", "false", "0", "disable", "close")
+                val res = withContext(Dispatchers.IO) {
+                    executor.execute("toggle_flashlight", JSONObject().put("enabled", on), confirmed = false)
+                }
+                if (res.success) "SUCCESS" else "GESTURE_FAILED"
+            }
+            "ADJUST_VOLUME" -> {
+                val lvl = arg.replace("%", "").toIntOrNull()
+                val params = if (lvl != null) JSONObject().put("direction", "set").put("level", lvl.coerceIn(0, 100))
+                else JSONObject().put("direction", arg.ifBlank { "up" })
+                val res = withContext(Dispatchers.IO) {
+                    executor.execute("adjust_volume", params, confirmed = false)
+                }
+                if (res.success) "SUCCESS" else "GESTURE_FAILED"
+            }
+            "OPEN_SETTINGS" -> {
+                val res = withContext(Dispatchers.IO) {
+                    executor.execute("open_settings", JSONObject().put("setting", arg.ifBlank { "general" }), confirmed = false)
+                }
+                if (res.success) "SUCCESS" else "NODE_NOT_FOUND"
+            }
+            "PLAY_MEDIA" -> {
+                val res = withContext(Dispatchers.IO) {
+                    executor.execute("PLAY_MEDIA", JSONObject().put("query", arg).put("platform", "youtube"), confirmed = false)
+                }
+                if (res.success) "SUCCESS" else "NODE_NOT_FOUND"
+            }
+            "MAPS_NAVIGATE" -> {
+                val res = withContext(Dispatchers.IO) {
+                    executor.execute("maps_navigate", JSONObject().put("destination", arg), confirmed = false)
+                }
+                if (res.success) "SUCCESS" else "NODE_NOT_FOUND"
+            }
+            "WEB_SEARCH" -> {
+                val res = withContext(Dispatchers.IO) {
+                    executor.execute("web_search", JSONObject().put("query", arg), confirmed = false)
+                }
+                if (res.success) "SUCCESS" else "NODE_NOT_FOUND"
+            }
+            "CALL_CONTACT", "WHATSAPP_AUDIO_CALL", "WHATSAPP_VIDEO_CALL" -> {
+                val mappedIntent = if (t == "CALL_CONTACT") "call_contact" else t
+                val lookup = withContext(Dispatchers.IO) { ContactResolver.resolve(applicationContext, arg, hypotheses) }
+                when (lookup) {
+                    is ContactResolver.Result.Single -> {
+                        val params = JSONObject()
+                            .put("contact_name", lookup.candidate.displayName)
+                            .put("phone_number", lookup.candidate.e164Number)
+                            .put("phone", lookup.candidate.e164Number)
+                        val res = withContext(Dispatchers.IO) {
+                            executor.execute(mappedIntent, params, confirmed = true, actionId = SafetyGuard.newActionId())
+                        }
+                        if (res.success) "SUCCESS" else "GESTURE_FAILED"
+                    }
+                    is ContactResolver.Result.Multiple -> {
+                        val baseJson = JSONObject().put("contact_name", arg).toString()
+                        ShortTermMemory.setDisambiguation(mappedIntent, baseJson, lookup.candidates)
+                        mainHandler.post {
+                            showDisambiguationSheet(mappedIntent, baseJson, lookup.candidates)
+                            speak(ContactDisambiguator.formatPrompt(lookup.candidates), followUp = true, silent = false)
+                        }
+                        "AWAITING_USER_CHOICE"
+                    }
+                    else -> "NODE_NOT_FOUND"
+                }
+            }
+            else -> withContext(Dispatchers.Default) {
+                AssistantAccessibilityService.performAgentAction(action)
+            }
+        }
+    }
+
+    private fun resumeAgentAfterConfirm() {
+        agentWaitingConfirm = false
+        hideChoiceSheet()
+        setBubbleState(BubbleState.THINKING)
+        AgentController.resumeAfterConfirm { loopResult ->
+            mainHandler.post { handleAgentLoopResult(loopResult) }
+        }
+    }
+
+    private fun resumeAgentWithUserAnswer(answer: String) {
+        agentWaitingUserInput = false
+        hideChoiceSheet()
+        setBubbleState(BubbleState.THINKING)
+        AgentController.resumeWithUserAnswer(answer) { loopResult ->
+            mainHandler.post { handleAgentLoopResult(loopResult) }
+        }
+    }
+
+    private fun handleAgentLoopResult(result: AgentLoopRunner.LoopResult) {
+        when (result) {
+            is AgentLoopRunner.LoopResult.Done -> {
+                agentWaitingConfirm = false
+                agentWaitingUserInput = false
+                hideChoiceSheet()
+                setBubbleState(BubbleState.IDLE)
+                val spoken = result.reply.ifBlank { "Task done" }
+                speak(spoken, followUp = false, silent = false)
+            }
+            is AgentLoopRunner.LoopResult.AskUser -> {
+                agentWaitingConfirm = false
+                agentWaitingUserInput = true
+                setBubbleState(BubbleState.AWAITING_CONFIRMATION)
+                val lowerPrompt = result.prompt.lowercase()
+                val isRideChoice = lowerPrompt.contains("cab") && (lowerPrompt.contains("auto") || lowerPrompt.contains("bike"))
+                showChoiceSheet(result.prompt) { container ->
+                    if (isRideChoice) {
+                        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                        for (opt in listOf("Cab", "Auto", "Bike")) {
+                            row.addView(Button(this).apply {
+                                text = opt
+                                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                                setOnClickListener { resumeAgentWithUserAnswer(opt) }
+                            })
+                        }
+                        container.addView(row)
+                    }
+                }
+                speak(result.prompt, followUp = true, silent = false)
+            }
+            is AgentLoopRunner.LoopResult.ConfirmRequired -> {
+                agentWaitingConfirm = true
+                agentWaitingUserInput = false
+                setBubbleState(BubbleState.AWAITING_CONFIRMATION)
+                showChoiceSheet(result.prompt) { container ->
+                    val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                    row.addView(Button(this).apply {
+                        text = "Cancel"
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                        setOnClickListener { cancelAll() }
+                    })
+                    row.addView(Button(this).apply {
+                        text = "Confirm"
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                        setOnClickListener { resumeAgentAfterConfirm() }
+                    })
+                    container.addView(row)
+                }
+                speak(result.prompt, followUp = true, silent = false)
+            }
+            is AgentLoopRunner.LoopResult.Stuck -> {
+                agentWaitingConfirm = false
+                hideChoiceSheet()
+                flashErrorThenIdle()
+                speak(result.message, followUp = false, silent = false)
+            }
+            is AgentLoopRunner.LoopResult.Failed -> {
+                agentWaitingConfirm = false
+                hideChoiceSheet()
+                flashErrorThenIdle()
+                speak(result.message, followUp = false, silent = false)
+            }
+            is AgentLoopRunner.LoopResult.Cancelled -> {
+                agentWaitingConfirm = false
+                hideChoiceSheet()
+                setBubbleState(BubbleState.IDLE)
+            }
         }
     }
 
@@ -467,6 +852,13 @@ class FloatingBubbleService : Service() {
                     stageConfirmation(null, pending.intent, params, "Send to $who?")
                 }
             }
+            is LocalFastPathRouter.RouteResult.AgentGoal -> {
+                startClosedLoopAgent(
+                    goal = route.originalGoal,
+                    initialAction = AgentAction(type = "OPEN_APP", text = route.targetApp, waitMs = 1800L),
+                    hypotheses = hypotheses
+                )
+            }
             is LocalFastPathRouter.RouteResult.LocalIntent -> {
                 val res = AssistantResponse(
                     actionId = null,
@@ -521,10 +913,34 @@ class FloatingBubbleService : Service() {
         }
         slotDraft = null
 
+        val callAndMsgIntents = setOf("whatsapp_send", "WHATSAPP_AUDIO_CALL", "WHATSAPP_VIDEO_CALL", "call_contact", "send_sms")
+        val stepsToRun = if (res.steps.isNotEmpty()) res.steps else listOf(ActionStep(res.intent, res.params))
+
+        // For multi-step compound commands (2–5 tasks), execute sequentially via TaskQueueRunner!
+        if (stepsToRun.size > 1 && stepsToRun.none { it.intent in setOf("CLICK_NODE", "TYPE_TEXT", "SCROLL", "WAIT_AND_RECHECK") }) {
+            val queueResult = taskQueue.runAll(stepsToRun) { step ->
+                executeQueuedStep(step, hypotheses, callAndMsgIntents, res.latencyMs)
+            }
+            when (queueResult) {
+                is TaskQueueRunner.RunResult.Finished -> {
+                    setBubbleState(BubbleState.IDLE)
+                    hideChoiceSheet()
+                    if (!res.silentHandoff && res.ttsReply.isNotBlank()) speak(res.ttsReply, followUp = false, silent = false)
+                }
+                is TaskQueueRunner.RunResult.Paused -> return
+                is TaskQueueRunner.RunResult.Cancelled -> return
+                is TaskQueueRunner.RunResult.Failed -> {
+                    flashErrorThenIdle()
+                    speak(queueResult.reason, followUp = false, silent = false)
+                }
+            }
+            return
+        }
+
         if (res.requiresConfirmation || res.riskLevel == RiskLevel.CONFIRM_REQUIRED) {
             val params = JSONObject(res.params.toString())
-            if (params.optString("phone_number").isBlank() && params.optString("contact_name").isNotBlank()
-                && res.intent in setOf("whatsapp_send", "call_contact", "send_sms")
+            if (params.optString("phone_number").isBlank() && params.optString("phone").isBlank() &&
+                params.optString("contact_name").isNotBlank() && res.intent in callAndMsgIntents
             ) {
                 val queryName = params.optString("contact_name")
                 // Run contact lookup on IO thread so the bubble NEVER freezes!
@@ -536,10 +952,25 @@ class FloatingBubbleService : Service() {
                     is ContactResolver.Result.Single -> {
                         params.put("contact_name", lookup.candidate.displayName)
                         params.put("phone_number", lookup.candidate.e164Number)
+                        params.put("phone", lookup.candidate.e164Number)
+                        // Single resolved contact match for calling -> bypass confirmation and place call immediately!
+                        if (SafetyGuard.canBypassConfirmationForSingleCall(res.intent, 1)) {
+                            val directActionId = SafetyGuard.newActionId()
+                            val execRes = withContext(Dispatchers.IO) {
+                                executor.execute(res.intent, params, confirmed = true, actionId = directActionId)
+                            }
+                            val spoken = if (!execRes.success) execRes.message ?: "Failed"
+                            else if (res.intent == "WHATSAPP_VIDEO_CALL") "Video calling ${lookup.candidate.displayName} on WhatsApp"
+                            else "Calling ${lookup.candidate.displayName}"
+                            auditLogger.log(directActionId, res.intent, RiskLevel.CONFIRM_REQUIRED, if (execRes.success) "executed_direct_single_match" else "failed_direct_call", lookup.candidate.displayName, res.latencyMs)
+                            if (execRes.success) setBubbleState(BubbleState.IDLE) else flashErrorThenIdle()
+                            speak(spoken, followUp = false, silent = false)
+                            return
+                        }
                     }
                     is ContactResolver.Result.Multiple -> {
                         showDisambiguationSheet(res.intent, params.toString(), lookup.candidates)
-                        speak("Found ${lookup.candidates.size} matches. Which number?", followUp = true, silent = false)
+                        speak(LocalFastPathRouter.formatDisambiguationPrompt(lookup.candidates), followUp = true, silent = false)
                         return
                     }
                     is ContactResolver.Result.PermissionMissing -> {
@@ -557,6 +988,8 @@ class FloatingBubbleService : Service() {
             val who = params.optString("contact_name").ifBlank { "contact" }
             val summary = when (res.intent) {
                 "call_contact" -> "Calling $who?"
+                "WHATSAPP_AUDIO_CALL" -> "Calling $who on WhatsApp?"
+                "WHATSAPP_VIDEO_CALL" -> "Video calling $who on WhatsApp?"
                 "whatsapp_send" -> "Send to $who?"
                 "send_sms" -> "Text $who?"
                 else -> res.ttsReply.ifBlank { "Confirm?" }
@@ -565,8 +998,7 @@ class FloatingBubbleService : Service() {
             return
         }
 
-        // Execute steps off the main thread so app discovery / Binder calls don't stall the bubble
-        val stepsToRun = if (res.steps.isNotEmpty()) res.steps else listOf(ActionStep(res.intent, res.params))
+        // Execute single or UI-automation steps off the main thread
         var recheckDelayMs = 0L
         var lastResult = ExecutionResult(true, null)
         for (step in stepsToRun) {
@@ -646,6 +1078,7 @@ class FloatingBubbleService : Service() {
 
     private fun showDisambiguationSheet(intent: String, baseParamsJson: String, candidates: List<ContactCandidate>) {
         pendingDisambiguation = PendingDisambiguation(intent, baseParamsJson, candidates)
+        ShortTermMemory.setDisambiguation(intent, baseParamsJson, candidates)
         sessionMemory.updateActiveTask(
             ActiveTaskContext(
                 lastIntent = intent,
@@ -663,12 +1096,16 @@ class FloatingBubbleService : Service() {
                     isAllCaps = false
                     setOnClickListener {
                         pendingDisambiguation = null
+                        ShortTermMemory.clearDisambiguation()
                         hideChoiceSheet()
                         val merged = JSONObject(baseParamsJson)
                             .put("contact_name", candidate.displayName)
                             .put("phone_number", candidate.e164Number)
-                        val summary = if (intent == "whatsapp_send") "Send to ${candidate.displayName}?" else "Calling ${candidate.displayName}?"
-                        stageConfirmation(null, intent, merged, summary)
+                        if (SafetyGuard.canBypassConfirmationForSingleCall(intent, 1)) {
+                            executeDirectCallNow(intent, merged, candidate.displayName, statusTag = "executed_direct_after_picker")
+                        } else {
+                            stageConfirmation(null, intent, merged, "Send to ${candidate.displayName}?")
+                        }
                     }
                 }
                 container.addView(btn)
@@ -732,18 +1169,96 @@ class FloatingBubbleService : Service() {
             BackendClient.sendConfirm(baseUrl, consumed.actionId, "approve")
             val result = executor.execute(consumed.intent, JSONObject(consumed.paramsJson), confirmed = true, actionId = consumed.actionId)
             val spoken = if (!result.success) result.message ?: "Failed"
-            else if (consumed.intent == "call_contact") "Calling ${consumed.recipientName.ifBlank { "contact" }}"
+            else if (consumed.intent == "call_contact" || consumed.intent == "WHATSAPP_AUDIO_CALL") "Calling ${consumed.recipientName.ifBlank { "contact" }}"
+            else if (consumed.intent == "WHATSAPP_VIDEO_CALL") "Video calling ${consumed.recipientName.ifBlank { "contact" }}"
             else result.message.orEmpty()
             auditLogger.log(consumed.actionId, consumed.intent, consumed.riskLevel, if (result.success) "executed_confirmed_bubble" else "failed_bubble", spoken)
             withContext(Dispatchers.Main) {
-                if (result.success) setBubbleState(BubbleState.IDLE) else flashErrorThenIdle()
-                speak(spoken, followUp = false, silent = spoken.isBlank())
+                if (result.success && taskQueue.hasPending()) {
+                    // Resume any remaining steps in a multi-task command!
+                    val callAndMsgIntents = setOf("whatsapp_send", "WHATSAPP_AUDIO_CALL", "WHATSAPP_VIDEO_CALL", "call_contact", "send_sms")
+                    val qRes = taskQueue.resume { step ->
+                        executeQueuedStep(step, emptyList(), callAndMsgIntents, 0L)
+                    }
+                    if (qRes is TaskQueueRunner.RunResult.Finished) setBubbleState(BubbleState.IDLE)
+                } else {
+                    if (result.success) setBubbleState(BubbleState.IDLE) else flashErrorThenIdle()
+                    speak(spoken, followUp = false, silent = spoken.isBlank())
+                }
             }
+        }
+    }
+
+    private suspend fun executeQueuedStep(
+        step: ActionStep,
+        hypotheses: List<String>,
+        callAndMsgIntents: Set<String>,
+        latencyMs: Long
+    ): TaskQueueRunner.StepOutcome {
+        val risk = SafetyGuard.enforceRiskFloor(step.intent, RiskLevel.SAFE)
+        if (risk == RiskLevel.BLOCKED) return TaskQueueRunner.StepOutcome.Failed("Blocked")
+
+        val params = JSONObject(step.params.toString())
+        if (risk == RiskLevel.CONFIRM_REQUIRED) {
+            if (params.optString("phone_number").isBlank() && params.optString("phone").isBlank() &&
+                params.optString("contact_name").isNotBlank() && step.intent in callAndMsgIntents
+            ) {
+                val queryName = params.optString("contact_name")
+                when (val lookup = withContext(Dispatchers.IO) { ContactResolver.resolve(applicationContext, queryName, hypotheses) }) {
+                    is ContactResolver.Result.Single -> {
+                        params.put("contact_name", lookup.candidate.displayName)
+                        params.put("phone_number", lookup.candidate.e164Number)
+                        params.put("phone", lookup.candidate.e164Number)
+                        if (SafetyGuard.canBypassConfirmationForSingleCall(step.intent, 1)) {
+                            val directActionId = SafetyGuard.newActionId()
+                            val execRes = withContext(Dispatchers.IO) {
+                                executor.execute(step.intent, params, confirmed = true, actionId = directActionId)
+                            }
+                            auditLogger.log(directActionId, step.intent, RiskLevel.CONFIRM_REQUIRED, if (execRes.success) "executed_direct_single_match" else "failed_direct_call", lookup.candidate.displayName, latencyMs)
+                            return if (execRes.success) TaskQueueRunner.StepOutcome.Completed(defaultWaitMs = 800L)
+                            else TaskQueueRunner.StepOutcome.Failed(execRes.message ?: "Call failed")
+                        }
+                    }
+                    is ContactResolver.Result.Multiple -> {
+                        showDisambiguationSheet(step.intent, params.toString(), lookup.candidates)
+                        speak(LocalFastPathRouter.formatDisambiguationPrompt(lookup.candidates), followUp = true, silent = false)
+                        return TaskQueueRunner.StepOutcome.PausedForUser
+                    }
+                    is ContactResolver.Result.PermissionMissing -> return TaskQueueRunner.StepOutcome.Failed("Grant contacts")
+                    is ContactResolver.Result.NotFound -> return TaskQueueRunner.StepOutcome.Failed("Not found")
+                }
+            }
+            val who = params.optString("contact_name").ifBlank { "contact" }
+            val summary = when (step.intent) {
+                "call_contact" -> "Calling $who?"
+                "WHATSAPP_AUDIO_CALL" -> "Calling $who on WhatsApp?"
+                "WHATSAPP_VIDEO_CALL" -> "Video calling $who on WhatsApp?"
+                "whatsapp_send" -> "Send to $who?"
+                "send_sms" -> "Text $who?"
+                else -> "Confirm?"
+            }
+            stageConfirmation(null, step.intent, params, summary)
+            return TaskQueueRunner.StepOutcome.PausedForUser
+        }
+
+        val execRes = withContext(Dispatchers.IO) {
+            executor.execute(step.intent, params, confirmed = false, hypotheses = hypotheses)
+        }
+        auditLogger.log(null, step.intent, RiskLevel.SAFE, if (execRes.success) "queue_step_ok" else "queue_step_fail", execRes.message.orEmpty(), latencyMs)
+        return if (execRes.success) {
+            val defaultWait = if (step.intent == "open_app") 1200L else 500L
+            TaskQueueRunner.StepOutcome.Completed(defaultWaitMs = defaultWait, requiresScreenCheck = step.requiresScreenCheck)
+        } else {
+            TaskQueueRunner.StepOutcome.Failed(execRes.message ?: "Failed")
         }
     }
 
     private fun cancelAll() {
         autonomousCancelled = true
+        taskQueue.clear()
+        AgentController.cancel()
+        agentWaitingConfirm = false
+        agentWaitingUserInput = false
         activeJob?.cancel()
         activeJob = null
         activeAutonomousCommand = null
@@ -753,6 +1268,7 @@ class FloatingBubbleService : Service() {
         val cleared = pendingStore.clear()
         slotDraft = null
         pendingDisambiguation = null
+        ShortTermMemory.clearDisambiguation()
         hideChoiceSheet()
         AssistantAccessibilityService.disarmAll()
         AssistantAccessibilityService.clearCachedNodes()

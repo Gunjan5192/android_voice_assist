@@ -174,6 +174,7 @@ class ReadinessActivity : AppCompatActivity() {
     private fun handlePermissionAction(id: PermissionManager.PermissionId) {
         when (id) {
             PermissionManager.PermissionId.RECORD_AUDIO -> requestRuntimeOrOpenSettings(Manifest.permission.RECORD_AUDIO)
+            PermissionManager.PermissionId.CALL_PHONE -> requestRuntimeOrOpenSettings(Manifest.permission.CALL_PHONE)
             PermissionManager.PermissionId.READ_CONTACTS -> requestRuntimeOrOpenSettings(Manifest.permission.READ_CONTACTS)
             PermissionManager.PermissionId.POST_NOTIFICATIONS -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

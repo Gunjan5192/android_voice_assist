@@ -19,9 +19,16 @@ object ContactResolver {
 
     sealed class Result {
         data object NotFound : Result()
-        data class Single(val candidate: ContactCandidate) : Result()
+        data class Single(val candidate: ContactCandidate, val isExactMatch: Boolean = false) : Result()
         data class Multiple(val candidates: List<ContactCandidate>) : Result()
         data object PermissionMissing : Result()
+    }
+
+    /** True when the candidate's normalized display name matches any spoken query exactly (incl. y24/by 24). */
+    fun isExactNormalizedMatch(candidate: ContactCandidate, queries: List<String>): Boolean {
+        val cNorm = PhoneticMatcher.normalizeCompact(candidate.displayName)
+        if (cNorm.isEmpty()) return false
+        return queries.any { q -> PhoneticMatcher.normalizeCompact(q) == cNorm }
     }
 
     data class ScoredCandidate(
@@ -80,24 +87,82 @@ object ContactResolver {
 
         val scored = rankCandidatesWithScores(allEntries.values.toList(), cleanedQueries)
         if (scored.isEmpty()) return Result.NotFound
-        if (scored.size == 1) return Result.Single(scored.first().candidate)
+        if (scored.size == 1) {
+            val only = scored.first().candidate
+            return Result.Single(only, isExactMatch = isExactNormalizedMatch(only, cleanedQueries))
+        }
 
         val top = scored[0]
         val second = scored[1]
-        // Clear winner by score margin -> execute directly without confusing user with unrelated names
-        val clearMargin = (top.score >= 85 && (top.score - second.score) >= 20) ||
+        val topIsExact = isExactNormalizedMatch(top.candidate, cleanedQueries)
+        // Clear winner by exact match or strong score margin -> execute directly
+        val clearMargin = (topIsExact && !isExactNormalizedMatch(second.candidate, cleanedQueries)) ||
+            (top.score >= 85 && (top.score - second.score) >= 20) ||
             (top.score >= 180 && second.score < 160)
         if (clearMargin) {
-            return Result.Single(top.candidate)
+            return Result.Single(top.candidate, isExactMatch = topIsExact)
         }
 
         // Only keep close competitors within reasonable margin of top score
         val closeMatches = scored.filter { it.score >= top.score - 25 }.take(8).map { it.candidate }
         return if (closeMatches.size == 1) {
-            Result.Single(closeMatches.first())
+            val only = closeMatches.first()
+            Result.Single(only, isExactMatch = isExactNormalizedMatch(only, cleanedQueries))
         } else {
             Result.Multiple(closeMatches)
         }
+    }
+
+    const val MIME_WHATSAPP_AUDIO_CALL = "vnd.android.cursor.item/vnd.com.whatsapp.voip.call"
+    const val MIME_WHATSAPP_VIDEO_CALL = "vnd.android.cursor.item/vnd.com.whatsapp.video.call"
+
+    /**
+     * Queries ContactsContract.Data for a synced WhatsApp audio/video call MIME row ID
+     * matching the resolved contact's normalized phone digits or display name.
+     */
+    fun lookupWhatsAppCallDataId(
+        context: Context,
+        e164Number: String,
+        displayName: String,
+        isVideo: Boolean
+    ): Long? {
+        val targetMime = if (isVideo) MIME_WHATSAPP_VIDEO_CALL else MIME_WHATSAPP_AUDIO_CALL
+        val targetTail = e164Number.replace(Regex("[^0-9]"), "").takeLast(10)
+        val normName = PhoneticMatcher.normalizeCompact(displayName)
+
+        return runCatching {
+            context.contentResolver.query(
+                ContactsContract.Data.CONTENT_URI,
+                arrayOf(
+                    ContactsContract.Data._ID,
+                    ContactsContract.Data.DISPLAY_NAME,
+                    ContactsContract.Data.DATA1,
+                    ContactsContract.Data.DATA3
+                ),
+                "${ContactsContract.Data.MIMETYPE} = ?",
+                arrayOf(targetMime),
+                null
+            )?.use { c ->
+                var nameMatchId: Long? = null
+                while (c.moveToNext()) {
+                    val dataId = c.getLong(0)
+                    val rowName = c.getString(1).orEmpty()
+                    val data1 = c.getString(2).orEmpty()
+                    val data3 = c.getString(3).orEmpty()
+                    val digits = data1.replace(Regex("[^0-9]"), "")
+                    if (targetTail.length >= 7 && digits.endsWith(targetTail)) {
+                        return@use dataId
+                    }
+                    if (normName.isNotEmpty() &&
+                        (PhoneticMatcher.normalizeCompact(rowName) == normName ||
+                            PhoneticMatcher.normalizeCompact(data3).contains(normName))
+                    ) {
+                        nameMatchId = dataId
+                    }
+                }
+                nameMatchId
+            }
+        }.getOrNull()
     }
 
     /** Pure fuzzy ranker returning candidates sorted best-first (JVM unit-testable). */
